@@ -1,0 +1,5 @@
+Work on a new branch google-build from main (v0.3.13). Improve this Tauri v2 desktop ebook reader (EPUB/CBZ/CBR/MOBI/PDF, 2-page page-curl flip, manga RTL, library, reading history in SQLite, Telegram Saved Messages as a comics store). Keep all existing features working. Do not push to main.
+
+Priority: make the page-curl flip smooth like real paper with no frame jumps, no mirrored back-face text, no black pages, lazy-load pages, open a 400MB MOBI in under 2 seconds. Follow the rules in REVIEW.md in the repo root — especially: true cylinder curl from src/lib/curl.ts (fold = perpendicular bisector of grab point to pointer, NOT a flat rotateY card), back face pre-mirrored in its cell so it reads correctly, NEVER put clip-path on the flip-leaf strip div (it breaks 3D in Chrome — use overflow:hidden only), fold sweeps vertically parallel to the spine, target page pre-decoded and kept alive under the leaf with a paper-white slot background.
+
+Run tsc, build and tests, fix any errors, and do not hand over a half-finished build. If something is not verified, say exactly what is unverified instead of claiming it is done.
