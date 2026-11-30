@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BookMeta, HistoryEntry } from "../types";
 import { api } from "../lib/api";
+import { pageUrl } from "../lib/pageUrl";
 import { isComicFormat } from "../lib/spread";
+
+/** Chuẩn hóa tiến độ đọc về khoảng 0..1 (tương thích cả DB lưu 0..1 lẫn 0..100). */
+function normProgress01(percent: number): number {
+  if (!Number.isFinite(percent) || percent <= 0) return 0;
+  const v = percent > 1.0001 ? percent / 100 : percent;
+  return Math.min(1, Math.max(0, v));
+}
 
 /** Gradient bìa theo định dạng (theo thiết kế v0.3.0: cv1–cv8). */
 function formatGradient(format: string): string {
@@ -56,11 +64,8 @@ export function BookCover({
       (es) => {
         if (es.some((e) => e.isIntersecting)) {
           io.disconnect();
-          api
-            .cbzPage(path, 0)
-            .then((p) => setImg(p.data_url))
-            .catch(() => undefined)
-            .finally(() => setTried(true));
+          setImg(pageUrl("cbz", path, 0));
+          setTried(true);
         }
       },
       { rootMargin: "200px" },
@@ -72,7 +77,21 @@ export function BookCover({
   return (
     <div ref={ref} className={className ?? "cover"} style={{ background: formatGradient(format) }}>
       {img ? (
-        <img src={img} alt="" />
+        <img
+          src={img}
+          alt=""
+          decoding="async"
+          onError={() => {
+            if (!path || img.startsWith("data:")) {
+              setImg(null);
+              return;
+            }
+            api
+              .cbzPage(path, 0)
+              .then((p) => setImg(p.data_url))
+              .catch(() => setImg(null));
+          }}
+        />
       ) : (
         <>
           <div className="cv-title">{title}</div>
@@ -150,7 +169,7 @@ export default function Library({
     const match = (t: string) => !q || t.toLowerCase().includes(q);
 
     const fromLocal = (m: BookMeta): GridItem => {
-      const h = byId.get(`local:${m.path}`);
+      const h = byId.get(m.id) ?? byId.get(`local:${m.path}`);
       return {
         key: `local:${m.path}`,
         title: m.name,
@@ -158,7 +177,7 @@ export default function Library({
         format: m.format,
         size: m.size,
         source: "local",
-        progress: h ? h.percent / 100 : null,
+        progress: h ? normProgress01(h.percent) : null,
         path: m.path,
         history: h,
         local: m,
@@ -171,7 +190,7 @@ export default function Library({
       format: h.format,
       size: 0,
       source: h.source === "telegram" ? "telegram" : "local",
-      progress: h.percent / 100,
+      progress: normProgress01(h.percent),
       path: h.path,
       history: h,
     });
@@ -275,10 +294,10 @@ export default function Library({
               Trang {continueBook.current_page + 1}
               {continueBook.total_pages > 0 ? ` / ${continueBook.total_pages}` : ""}
               {continueBook.chapter ? ` · ${continueBook.chapter}` : ""}
-              {` · ${Math.round(continueBook.percent)}%`}
+              {` · ${Math.round(normProgress01(continueBook.percent) * 100)}%`}
             </p>
             <div className="cc-progress">
-              <i style={{ width: `${Math.min(100, Math.max(0, continueBook.percent))}%` }} />
+              <i style={{ width: `${Math.round(normProgress01(continueBook.percent) * 100)}%` }} />
             </div>
             <div className="cc-actions">
               <button className="btn-read" onClick={() => onResume(continueBook)}>

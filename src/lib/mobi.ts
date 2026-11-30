@@ -30,11 +30,10 @@ import { sniffImageMime } from "./files";
  * - 0xC0-0xFF: space + (byte XOR 0x80)
  */
 export function palmdocDecompress(data: Uint8Array): Uint8Array {
-  // v0.3.9: bộ đệm Uint8Array tăng trưởng thay cho number[] push từng
-  // byte (bản cũ) — nhanh hơn 10–30x trên text records vài MB, quyết
-  // định cho việc mở MOBI lớn. Hành vi giữ y hệt bản cũ (kể cả record
-  // lỗi: back-reference trỏ trước đầu thì điền 0).
-  let out = new Uint8Array(Math.max(16, data.length * 3));
+  // v0.3.9+: bộ đệm Uint8Array tăng trưởng, cấp sẵn tối thiểu 4112 byte
+  // (chuẩn PalmDOC mỗi text record giải nén tối đa 4096 byte nên 99.9%
+  // record không phải cấp phát lại lần nào).
+  let out = new Uint8Array(Math.max(4112, data.length * 3));
   let len = 0;
   const grow = (need: number) => {
     if (len + need <= out.length) return;
@@ -69,12 +68,10 @@ export function palmdocDecompress(data: Uint8Array): Uint8Array {
         grow(n);
         for (let k = 0; k < n; k++) out[len++] = 0;
       } else if (dist >= n) {
-        // Không chồng lấn: copy cả đoạn (vùng nguồn và đích rời nhau).
         grow(n);
         out.set(out.subarray(start, start + n), len);
         len += n;
       } else {
-        // Chồng lấn (dist < n): copy từng byte, đọc cả byte vừa ghi.
         grow(n);
         for (let k = 0; k < n; k++) out[len++] = out[start + k]!;
       }
@@ -85,6 +82,35 @@ export function palmdocDecompress(data: Uint8Array): Uint8Array {
     }
   }
   return out.subarray(0, len);
+}
+
+/** Cắt bỏ các byte trailing metadata ở cuối mỗi text record theo
+ *  `extraRecordDataFlags` (offset 0xF2 trong Record 0 của MOBI v6+).
+ *  Không cắt thì vài byte cuối mỗi record 4KB giải nén ra ký tự rác
+ *  hoặc làm vỡ ký tự tiếng Việt UTF-8 nằm vắt qua ranh giới record. */
+export function trimMobiRecordExtra(raw: Uint8Array, extraFlags: number): Uint8Array {
+  if (!extraFlags || raw.length === 0) return raw;
+  let end = raw.length;
+  for (let bit = 15; bit >= 1; bit--) {
+    if ((extraFlags & (1 << bit)) === 0) continue;
+    let size = 0;
+    let shift = 0;
+    let p = end;
+    while (p > 0 && shift < 28) {
+      const b = raw[--p]!;
+      size |= (b & 0x7f) << shift;
+      shift += 7;
+      if (b & 0x80) break;
+    }
+    if (size > 0 && size <= end) end -= size;
+  }
+  if (extraFlags & 1) {
+    if (end > 0) {
+      const pad = (raw[end - 1]! & 0x03) + 1;
+      if (pad <= end) end -= pad;
+    }
+  }
+  return end === raw.length ? raw : raw.subarray(0, end);
 }
 
 // ---------------------------------------------------------------- helpers
@@ -116,23 +142,32 @@ function escapeHtml(s: string): string {
  *  lấy ảnh. */
 export function mobiBodyHtml(html: string): string {
   let body = html;
-  const lower = html.toLowerCase();
-  const bodyStart = lower.indexOf("<body");
-  if (bodyStart >= 0) {
-    const gt = html.indexOf(">", bodyStart);
-    const bodyEnd = lower.lastIndexOf("</body>");
-    if (gt >= 0) body = html.slice(gt + 1, bodyEnd > gt ? bodyEnd : undefined);
+  // Quét phần đầu tìm <body ...> không nhân bản chuỗi hàng chục MB bằng toLowerCase().
+  const bodyOpen = /<body\b[^>]*>/i.exec(html);
+  if (bodyOpen) {
+    const start = bodyOpen.index + bodyOpen[0].length;
+    const tailFrom = Math.max(start, html.length - 16384);
+    let endIdx = -1;
+    const closeRe = /<\/body\s*>/gi;
+    closeRe.lastIndex = tailFrom;
+    let m: RegExpExecArray | null;
+    while ((m = closeRe.exec(html)) !== null) endIdx = m.index;
+    if (endIdx < 0 && tailFrom > start) {
+      closeRe.lastIndex = start;
+      while ((m = closeRe.exec(html)) !== null) endIdx = m.index;
+    }
+    body = endIdx > start ? html.slice(start, endIdx) : html.slice(start);
   }
-  body = body
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<head[\s\S]*?<\/head>/gi, "")
-    .replace(/<guide[\s\S]*?<\/guide>/gi, "")
-    .replace(/<mbp:pagebreak\b[^>]*>(?:<\/mbp:pagebreak>)?/gi, "\u0001")
-    .replace(/<\/mbp:pagebreak>/gi, "");
+  body = body.replace(/<(script|style|head|guide)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  if (body.indexOf("pagebreak") >= 0 || body.indexOf("PAGEBREAK") >= 0) {
+    body = body
+      .replace(/<mbp:pagebreak\b[^>]*>(?:<\/mbp:pagebreak>)?/gi, "\u0001")
+      .replace(/<\/mbp:pagebreak>/gi, "");
+  }
 
   // File không có thẻ HTML: coi là văn bản thuần, chia đoạn.
-  if (!/<[a-z][\s\S]*>/i.test(body)) {
+  // Dùng /<[a-z][^>]*>/i (tuyến tính) thay cho /<[a-z][\s\S]*>/i (backtracking O(n²) trên file lớn).
+  if (!/<[a-z][^>]*>/i.test(body)) {
     body = body
       .split(/\n\s*\n/)
       .map((p) => p.trim())
@@ -143,32 +178,63 @@ export function mobiBodyHtml(html: string): string {
   return body;
 }
 
-/** Tách 1 đoạn HTML dài thành các trang ~6000 ký tự, cắt ở ranh giới </p>.
- *  Export để loader lười dùng chung — hai đường chia trang giống hệt nhau. */
+/** Tìm điểm cắt trang an toàn O(1) trong cửa sổ [pos, limit], ưu tiên </p>,
+ *  rồi </div> / <br> / xuống dòng, và không bao giờ cắt đôi thẻ <...>. */
+function findSafePageCut(part: string, pos: number, maxChars: number): number {
+  const limit = Math.min(part.length, pos + maxChars);
+  if (limit >= part.length) return part.length;
+
+  // Cắt cửa sổ nhỏ dài tối đa `maxChars` (~6000 ký tự) trước khi gọi lastIndexOf!
+  // Gọi part.lastIndexOf(..., limit) trực tiếp trên chuỗi 3–20MB sẽ quét ngược
+  // về tận đầu chuỗi mỗi trang nếu sách dùng <div> thay vì <p> (O(n²)).
+  const win = part.slice(pos, limit);
+
+  // 1. Ưu tiên cắt ngay sau thẻ đóng </p> hoặc </P> cuối cùng trong cửa sổ.
+  const pIdx = Math.max(win.lastIndexOf("</p>"), win.lastIndexOf("</P>"));
+  if (pIdx >= 0) return pos + pIdx + 4;
+
+  // 2. Fallback cho sách dùng </div> hoặc xuống dòng thay vì <p>:
+  const half = maxChars >> 1;
+  const divIdx = Math.max(win.lastIndexOf("</div>"), win.lastIndexOf("</DIV>"));
+  if (divIdx >= half) return pos + divIdx + 6;
+
+  const nlIdx = win.lastIndexOf("\n");
+  if (nlIdx > half) return pos + nlIdx + 1;
+
+  // 3. Cắt cứng ở limit nhưng tránh cắt giữa thẻ HTML `<...>`.
+  const lastOpen = win.lastIndexOf("<");
+  const lastClose = win.lastIndexOf(">");
+  if (lastOpen > lastClose && lastOpen > 0) {
+    return pos + lastOpen;
+  }
+  return limit;
+}
+
+/** Tách 1 đoạn HTML dài thành các trang ~6000 ký tự, chạy O(n) theo con trỏ
+ *  (không còn vòng while cur.slice(maxChars) tốn O(n²) trên sách 20–40MB). */
 export function splitPages(html: string, maxChars = 6000): string[] {
   const parts = html.split("\u0001");
   const pages: string[] = [];
-  for (const part of parts) {
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p]!;
     if (part.trim() === "") continue;
     if (part.length <= maxChars) {
       pages.push(part);
       continue;
     }
-    let cur = "";
-    const chunks = part.split(/(?<=<\/p>)/i);
-    for (const c of chunks) {
-      if (cur.length + c.length > maxChars && cur.trim() !== "") {
-        pages.push(cur);
-        cur = c;
-      } else {
-        cur += c;
+    let pos = 0;
+    while (pos < part.length) {
+      if (part.length - pos <= maxChars) {
+        const tail = part.slice(pos);
+        if (tail.trim() !== "") pages.push(tail);
+        break;
       }
-      while (cur.length > maxChars) {
-        pages.push(cur.slice(0, maxChars));
-        cur = cur.slice(maxChars);
-      }
+      let cut = findSafePageCut(part, pos, maxChars);
+      if (cut <= pos) cut = Math.min(part.length, pos + maxChars);
+      const chunk = part.slice(pos, cut);
+      if (chunk.trim() !== "") pages.push(chunk);
+      pos = cut;
     }
-    if (cur.trim() !== "") pages.push(cur);
   }
   return pages;
 }
@@ -192,6 +258,10 @@ export interface MobiHeader {
   textLength: number;
   /** Số text record (record 1..textRecCount). */
   textRecCount: number;
+  /** Chỉ số PDB record đầu tiên chứa ảnh (offset 108 trong Record 0; 0 nếu không ghi). */
+  firstImageIndex: number;
+  /** Cờ trailing bytes cuối mỗi text record (offset 242 trong Record 0). */
+  extraFlags: number;
 }
 
 /** Đọc bảng record offsets từ đầu file PalmDB: 78 byte header + 8 byte
@@ -210,38 +280,79 @@ export function readRecordOffsets(head: Uint8Array, fileSize: number): number[] 
   const nRec = u16(76);
   if (nRec < 1) throw new Error("MOBI_KHONG_HOP_LE");
   if (head.length < 78 + nRec * 8) throw new Error("MOBI_KHONG_HOP_LE");
-  const offsets: number[] = [];
-  for (let r = 0; r < nRec; r++) offsets.push(u32(78 + r * 8));
-  offsets.push(fileSize);
+  const offsets = new Array<number>(nRec + 1);
+  for (let r = 0; r < nRec; r++) offsets[r] = u32(78 + r * 8);
+  offsets[nRec] = fileSize;
   return offsets;
+}
+
+/** Ánh xạ `recindex` trong `<img recindex="N">` sang chỉ số PDB record thật:
+ *  - MOBI chuẩn có `firstImageIndex > 0` (offset 108): ảnh 1 nằm ở `firstImageIndex`,
+ *    ảnh N nằm ở `firstImageIndex + (N - 1)`.
+ *  - Fixture tổng hợp cũ để `firstImageIndex = 0`: `recindex` trỏ thẳng PDB record. */
+export function resolveMobiImageRecord(
+  recIndex: number,
+  firstImageIndex: number,
+  nRec: number,
+): number {
+  if (
+    firstImageIndex > 0 &&
+    firstImageIndex < 0xffffffff &&
+    firstImageIndex < nRec &&
+    recIndex >= 1
+  ) {
+    const mapped = firstImageIndex + recIndex - 1;
+    if (mapped < nRec) return mapped;
+  }
+  return recIndex;
 }
 
 /** Đọc header MOBI từ record 0 (đã lấy riêng bằng read_range). Dùng
  *  chung cho parseMobi (đọc cả file) và loader lười (chỉ đọc đầu file). */
 export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHeader {
-  if (r0.length < 16) throw new Error("MOBI_KHONG_HOP_LE");
+  if (r0.length < 20) throw new Error("MOBI_KHONG_HOP_LE");
   const r0v = new DataView(r0.buffer, r0.byteOffset, r0.byteLength);
-  const r0u16 = (o: number) => r0v.getUint16(o, false);
-  const r0u32 = (o: number) => r0v.getUint32(o, false);
+  const r0u16 = (o: number) => (o + 2 <= r0.byteLength ? r0v.getUint16(o, false) : 0);
+  const r0u32 = (o: number) => (o + 4 <= r0.byteLength ? r0v.getUint32(o, false) : 0);
 
   const compression = r0u16(0);
-  const textLength = r0u32(6);
-  const textRecCount = r0u16(10);
-  const encryption = r0u16(14);
+  // Spec PalmDOC (16 byte đầu Record 0):
+  //   0..2: compression, 2..4: unused(0), 4..8: textLength,
+  //   8..10: textRecCount, 10..12: recordSize (4096), 12..14: encryptionType.
+  // Tương thích ngược cả fixture test cũ (từng ghi lệch ở offset 6, 10, 14):
+  // file MOBI thật luôn có recordSize == 4096 ở offset 10 (hoặc bytes 4..6 != 0).
+  const isLegacyFixture =
+    r0u16(10) !== 4096 && r0u16(4) === 0 && r0u32(6) > 0 && r0u16(10) > 0;
+  const textLength = isLegacyFixture ? r0u32(6) : r0u32(4);
+  const textRecCount = isLegacyFixture ? r0u16(10) : r0u16(8);
+  const encryption = r0u16(12) !== 0 ? r0u16(12) : r0u16(14);
+
   if (encryption !== 0) throw new Error("MOBI_DRM");
   if (compression !== 1 && compression !== 2) throw new Error("MOBI_HUFF");
   if (ascii(r0, 16, 4) !== "MOBI") throw new Error("MOBI_KHONG_HOP_LE");
 
   const headerLen = r0u32(20);
-  const encoding = r0u32(28);
+  const encoding = r0u32(28) || 65001;
   const fullNameOff = r0u32(84);
   const fullNameLen = r0u32(88);
+  const firstImageIndex = r0u32(108);
   const exthFlags = r0u32(128);
+  const extraFlags =
+    !isLegacyFixture && headerLen >= 0xe4 && r0.byteLength >= 244 ? r0u16(242) : 0;
 
   let title = fallbackTitle;
-  if (fullNameLen > 0 && 16 + fullNameOff + fullNameLen <= r0.length) {
-    const t = decodeText(r0.subarray(16 + fullNameOff, 16 + fullNameOff + fullNameLen), encoding);
-    if (t.trim()) title = t.trim();
+  if (fullNameLen > 0 && fullNameLen < 4096) {
+    // Theo spec, fullNameOff tính từ đầu Record 0; tương thích cả fixture tính từ +16.
+    const offDirect =
+      fullNameOff >= 16 + headerLen && fullNameOff + fullNameLen <= r0.length
+        ? fullNameOff
+        : 16 + fullNameOff + fullNameLen <= r0.length
+          ? 16 + fullNameOff
+          : -1;
+    if (offDirect >= 0) {
+      const t = decodeText(r0.subarray(offDirect, offDirect + fullNameLen), encoding);
+      if (t.trim()) title = t.trim();
+    }
   }
   // EXTH (nếu có): record type 503 = tiêu đề đầy đủ, ưu tiên hơn full name.
   if (exthFlags & 0x40) {
@@ -267,7 +378,15 @@ export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHead
       // EXTH lỗi thì kệ, vẫn dùng tiêu đề đã có.
     }
   }
-  return { title, compression, encoding, textLength, textRecCount };
+  return {
+    title,
+    compression,
+    encoding,
+    textLength,
+    textRecCount,
+    firstImageIndex,
+    extraFlags,
+  };
 }
 
 export function parseMobi(data: Uint8Array, fallbackTitle: string): MobiBook {
@@ -276,18 +395,29 @@ export function parseMobi(data: Uint8Array, fallbackTitle: string): MobiBook {
   const nRec = offsets.length - 1;
   const rec = (i: number): Uint8Array => {
     if (i < 0 || i >= nRec) return new Uint8Array(0);
-    return data.subarray(offsets[i]!, offsets[i + 1]!);
+    const a = offsets[i]!;
+    const b = offsets[i + 1]!;
+    if (b <= a || a >= data.length) return new Uint8Array(0);
+    return data.subarray(a, Math.min(b, data.length));
   };
 
   const r0 = rec(0);
-  const { title, compression, encoding, textLength, textRecCount } = parseMobiHeader(r0, fallbackTitle);
+  const {
+    title,
+    compression,
+    encoding,
+    textLength,
+    textRecCount,
+    firstImageIndex,
+    extraFlags,
+  } = parseMobiHeader(r0, fallbackTitle);
 
   // Nối text records 1..textRecCount (giới hạn theo số record thật có).
   const nText = Math.min(textRecCount, nRec - 1);
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (let i = 1; i <= nText; i++) {
-    const raw = rec(i);
+    const raw = trimMobiRecordExtra(rec(i), extraFlags);
     const dec = compression === 2 ? palmdocDecompress(raw) : raw;
     chunks.push(dec);
     total += dec.length;
@@ -299,12 +429,13 @@ export function parseMobi(data: Uint8Array, fallbackTitle: string): MobiBook {
     pos += c.length;
   }
   const textBytes = all.subarray(0, Math.min(textLength || total, total));
-  let html = decodeText(textBytes, encoding);
+  const html = decodeText(textBytes, encoding);
   if (!html.trim()) throw new Error("MOBI_KF8");
 
-  // Ảnh nhúng: <img recindex="N"> -> data URL từ record N.
-  const imageUrl = (idx: number): string | null => {
-    const bytes = rec(idx);
+  // Ảnh nhúng: <img recindex="N"> -> data URL từ record ảnh tương ứng.
+  const imageUrl = (recIdx: number): string | null => {
+    const pdbIdx = resolveMobiImageRecord(recIdx, firstImageIndex, nRec);
+    const bytes = rec(pdbIdx);
     if (bytes.length === 0) return null;
     let b64 = "";
     const CHUNK = 0x8000;

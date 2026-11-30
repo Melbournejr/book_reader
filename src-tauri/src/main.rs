@@ -178,9 +178,7 @@ pub struct FolderEntry {
 }
 
 /// Liệt kê con TRỰC TIẾP của 1 thư mục (không đệ quy): thư mục con trước,
-/// rồi tới file sách — mỗi nhóm sắp theo tên. Đây là nền cho màn "Thư mục"
-/// (cây thư mục): mở thư mục to không còn đổ tất cả sách vào 1 danh sách
-/// phẳng nữa mà duyệt từng tầng như Explorer.
+/// rồi tới file sách — mỗi nhóm sắp theo tên.
 #[tauri::command]
 fn list_folder(path: String) -> Result<Vec<FolderEntry>, String> {
     let rd = std::fs::read_dir(&path).map_err(|e| e.to_string())?;
@@ -221,18 +219,6 @@ fn list_folder(path: String) -> Result<Vec<FolderEntry>, String> {
 
 // ---------- CBZ: đọc lười từng trang ----------
 
-/// Chỉ mục CBZ (đã sắp xếp tự nhiên theo tên: page1, page2, page10...).
-/// Đọc thật từ file đúng 1 lần rồi cache theo (đường dẫn, kích thước,
-/// thời gian sửa); các lần sau dùng lại — KHÔNG quét lại file.
-///
-/// Trước v0.3.2, mỗi lần nạp 1 trang (`cbz_page`) đều chạy lại toàn bộ
-/// hàm này (mở file + `by_index` từng entry + sắp xếp) rồi mới giải nén
-/// trang đó; mở 1 file CBZ 300MB là 4 lần quét, mỗi lần lật trang lại
-/// quét thêm — trên ổ chậm là đơ cứng cả app ("not responding").
-/// Quét chỉ mục CBZ: chỉ tên file ảnh, sắp xếp tự nhiên (page1, page2,
-/// page10...). Không giải nén gì cả. Dùng chung cho lệnh `cbz_index`
-/// (có cache) và protocol `mio-page://` (không cache, mỗi lần gọi quét
-/// lại central directory — chỉ vài ms, chạy trên luồng nền của WebView).
 fn scan_cbz_entries(path: &str) -> Result<Vec<(usize, String)>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
@@ -249,8 +235,6 @@ fn scan_cbz_entries(path: &str) -> Result<Vec<(usize, String)>, String> {
     Ok(entries)
 }
 
-/// Đọc ĐÚNG 1 entry trong ZIP ra bytes thô (không base64). Dùng chung
-/// cho lệnh `cbz_page` và protocol `mio-page://`.
 fn read_cbz_entry(path: &str, archive_idx: usize) -> Result<Vec<u8>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
@@ -260,7 +244,7 @@ fn read_cbz_entry(path: &str, archive_idx: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn cbz_entries(state: &State<AppState>, path: &str) -> Result<Vec<(usize, String)>, String> {
+fn cbz_entries(state: &AppState, path: &str) -> Result<Vec<(usize, String)>, String> {
     let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let size = m.len();
     let modified = m
@@ -280,8 +264,7 @@ fn cbz_entries(state: &State<AppState>, path: &str) -> Result<Vec<(usize, String
     let entries = scan_cbz_entries(path)?;
     {
         let mut cache = state.cbz_cache.lock().map_err(|e| e.to_string())?;
-        if cache.len() >= 8 {
-            // Giữ cache gọn: quá 8 file thì dọn bớt 1 mục cũ bất kỳ.
+        if cache.len() >= 12 {
             if let Some(k) = cache.keys().next().cloned() {
                 cache.remove(&k);
             }
@@ -298,8 +281,6 @@ fn cbz_entries(state: &State<AppState>, path: &str) -> Result<Vec<(usize, String
     Ok(entries)
 }
 
-/// Đọc chỉ mục ZIP: chỉ tên file ảnh, sắp xếp tự nhiên (page1, page2, page10...).
-/// Không giải nén gì cả.
 #[tauri::command]
 fn cbz_index(state: State<AppState>, path: String) -> Result<Vec<String>, String> {
     Ok(cbz_entries(&state, &path)?
@@ -309,7 +290,6 @@ fn cbz_index(state: State<AppState>, path: String) -> Result<Vec<String>, String
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    // So sánh tự nhiên đơn giản: tách số ra so theo số.
     let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
     loop {
         match (ai.peek(), bi.peek()) {
@@ -341,10 +321,6 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Đọc ĐÚNG 1 trang ảnh trong CBZ, trả về data URL base64.
-/// File gốc không bao giờ bị copy hay sửa.
-/// Dùng chỉ mục đã cache (xem cbz_entries) + `by_index` thẳng tới entry —
-/// không quét lại file, không tìm tên tuyến tính như trước v0.3.2.
 #[tauri::command]
 fn cbz_page(state: State<AppState>, path: String, index: usize) -> Result<CbzPage, String> {
     let entries = cbz_entries(&state, &path)?;
@@ -355,13 +331,7 @@ fn cbz_page(state: State<AppState>, path: String, index: usize) -> Result<CbzPag
         .clone();
     drop(entries);
     let buf = read_cbz_entry(&path, archive_idx)?;
-    let mime = match ext_of(Path::new(&name)).as_str() {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "avif" => "image/avif",
-        _ => "image/jpeg",
-    };
+    let mime = sniff_image_mime(&buf, &name);
     Ok(CbzPage {
         data_url: format!("data:{};base64,{}", mime, B64.encode(&buf)),
         name,
@@ -370,14 +340,15 @@ fn cbz_page(state: State<AppState>, path: String, index: usize) -> Result<CbzPag
     })
 }
 
-/// Đọc 1 đoạn byte bất kỳ trong file local (dùng cho EPUB/CBZ range, và để
-/// frontend tự giải nén khi cần). Trả base64, không copy file.
 #[tauri::command]
 fn read_range(path: String, offset: u64, length: u64) -> Result<String, String> {
+    if length == 0 {
+        return Ok(String::new());
+    }
     let mut f = File::open(&path).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; length as usize];
-    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(length.min(16 * 1024 * 1024) as usize);
+    f.take(length).read_to_end(&mut buf).map_err(|e| e.to_string())?;
     Ok(B64.encode(&buf))
 }
 
@@ -501,8 +472,7 @@ fn stats_per_book(state: State<AppState>) -> Result<Vec<StatsPerBook>, String> {
     history::stats_per_book(&p)
 }
 
-// ---------- P2: OPDS — ghi file sách đã tải về (frontend tải qua fetch,
-// Rust chỉ ghi bytes ra đĩa; không copy gì vào app) ----------
+// ---------- P2: OPDS — ghi file sách đã tải về ----------
 
 #[tauri::command]
 fn write_file_bytes(path: String, b64: String) -> Result<u64, String> {
@@ -514,24 +484,8 @@ fn write_file_bytes(path: String, b64: String) -> Result<u64, String> {
     Ok(bytes.len() as u64)
 }
 
-// ---------- custom protocol mio-page:// (v0.3.9) ----------
-//
-// Trang ảnh CBZ nạp qua URL thật thay vì base64 qua invoke: WebView
-// load ảnh như ảnh web bình thường (bất đồng bộ, cache theo URL, giải
-// mã ngoài luồng chính) — đúng mô hình blob URL của bản web mà Thiện
-// khen mượt. Không có base64 (+33%), không có chuỗi JSON vài MB qua
-// cầu invoke, không giải mã lại khi lật tới-lui cùng trang.
-//
-// URL: mio-page://cbz/<đường dẫn file đã encodeURIComponent>/<số trang>
-// Handler KHÔNG dùng AppState (không phụ thuộc API UriSchemeContext):
-// mỗi request quét lại central directory của ZIP (vài ms, trên luồng
-// nền của WebView) rồi đọc đúng 1 entry — cùng hàm scan_cbz_entries
-// và read_cbz_entry với lệnh cbz_index/cbz_page nên thứ tự trang
-// giống hệt nhau, không lệch nhãn/ảnh.
-// Nếu protocol lỗi (vd file đã đổi/xóa), frontend dùng fallback base64
-// qua lệnh cbz_page (xem ReaderPage.fallback) — trang vẫn hiện.
+// ---------- custom protocol mio-page (CBZ / MOBI / EPUB) ----------
 
-/// Giải mã percent-encoding (đường dẫn đã encodeURIComponent ở frontend).
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -550,56 +504,136 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Phục vụ 1 trang ảnh CBZ cho custom protocol. Trả 404 khi sách hoặc
-/// trang không còn tồn tại (frontend sẽ dùng fallback base64).
-fn page_response(uri: &http::Uri) -> http::Response<Vec<u8>> {
-    let err = |status: http::StatusCode, msg: &str| {
-        http::Response::builder()
-            .status(status)
-            .header("content-type", "text/plain; charset=utf-8")
-            .body(msg.as_bytes().to_vec())
-            .unwrap()
-    };
-    // mio-page://cbz/<encoded-path>/<index> -> path() = "/<encoded>/<index>"
-    let path = uri.path();
-    let Some(rest) = path.strip_prefix('/') else {
-        return err(http::StatusCode::BAD_REQUEST, "bad page url");
-    };
-    let Some(after_kind) = rest.strip_prefix("cbz/") else {
-        return err(http::StatusCode::NOT_FOUND, "unknown page source");
-    };
-    let Some(slash) = after_kind.rfind('/') else {
-        return err(http::StatusCode::BAD_REQUEST, "bad page url");
-    };
-    let (enc_path, idx_str) = (&after_kind[..slash], &after_kind[slash + 1..]);
-    let Ok(index) = idx_str.parse::<usize>() else {
-        return err(http::StatusCode::BAD_REQUEST, "bad page index");
-    };
-    let file_path = percent_decode(enc_path);
-    let entries = match scan_cbz_entries(&file_path) {
-        Ok(e) => e,
-        Err(_) => return err(http::StatusCode::NOT_FOUND, "book not found"),
-    };
-    let Some((archive_idx, name)) = entries.get(index) else {
-        return err(http::StatusCode::NOT_FOUND, "page not found");
-    };
-    let (archive_idx, name) = (*archive_idx, name.clone());
-    let mime = match ext_of(Path::new(&name)).as_str() {
+fn sniff_image_mime(bytes: &[u8], name_hint: &str) -> &'static str {
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 4
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4e
+        && bytes[3] == 0x47
+    {
+        return "image/png";
+    }
+    if bytes.len() >= 3 && &bytes[0..3] == b"GIF" {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    match ext_of(Path::new(name_hint)).as_str() {
         "png" => "image/png",
         "webp" => "image/webp",
         "gif" => "image/gif",
         "avif" => "image/avif",
+        "svg" => "image/svg+xml",
         _ => "image/jpeg",
+    }
+}
+
+/// Tách `(kind, file_path, tail)` từ mọi biến thể URL của custom protocol:
+/// - Windows WebView2: `http://mio-page.localhost/<kind>/<enc-path>/<tail>`
+/// - macOS / Linux:    `mio-page://localhost/<kind>/<enc-path>/<tail>`
+/// - Dạng ngắn cũ:     `mio-page://<kind>/<enc-path>/<tail>` (`kind` nằm ở `uri.host()`!)
+fn parse_protocol_uri(uri: &http::Uri) -> Option<(String, String, String)> {
+    let host = uri.host().unwrap_or("");
+    let raw_path = uri.path().trim_start_matches('/');
+    let combined = if !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+        && !host.eq_ignore_ascii_case("mio-page.localhost")
+    {
+        format!("{}/{}", host, raw_path)
+    } else {
+        raw_path.to_string()
     };
-    let bytes = match read_cbz_entry(&file_path, archive_idx) {
-        Ok(b) => b,
-        Err(_) => return err(http::StatusCode::NOT_FOUND, "page not found"),
+    let first_slash = combined.find('/')?;
+    let last_slash = combined.rfind('/')?;
+    if first_slash == 0 || last_slash <= first_slash {
+        return None;
+    }
+    let kind = combined[..first_slash].to_lowercase();
+    let enc_path = &combined[first_slash + 1..last_slash];
+    let tail = &combined[last_slash + 1..];
+    if enc_path.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((kind, percent_decode(enc_path), tail.to_string()))
+}
+
+fn page_response(uri: &http::Uri, state: Option<&AppState>) -> http::Response<Vec<u8>> {
+    let err = |status: http::StatusCode, msg: &str| {
+        http::Response::builder()
+            .status(status)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("access-control-allow-origin", "*")
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
     };
+    let Some((kind, file_path, tail)) = parse_protocol_uri(uri) else {
+        return err(http::StatusCode::BAD_REQUEST, "bad page url");
+    };
+
+    let (bytes, mime) = match kind.as_str() {
+        "cbz" => {
+            let Ok(index) = tail.parse::<usize>() else {
+                return err(http::StatusCode::BAD_REQUEST, "bad page index");
+            };
+            let entries = match state {
+                Some(st) => cbz_entries(st, &file_path),
+                None => scan_cbz_entries(&file_path),
+            };
+            let Ok(entries) = entries else {
+                return err(http::StatusCode::NOT_FOUND, "book not found");
+            };
+            let Some((archive_idx, name)) = entries.get(index).cloned() else {
+                return err(http::StatusCode::NOT_FOUND, "page not found");
+            };
+            let Ok(buf) = read_cbz_entry(&file_path, archive_idx) else {
+                return err(http::StatusCode::NOT_FOUND, "page not found");
+            };
+            let m = sniff_image_mime(&buf, &name);
+            (buf, m)
+        }
+        "mobi" => {
+            let decoded_tail = percent_decode(&tail);
+            let Some((off_s, len_s)) = decoded_tail.split_once('-') else {
+                return err(http::StatusCode::BAD_REQUEST, "bad mobi slice");
+            };
+            let (Ok(offset), Ok(length)) = (off_s.parse::<u64>(), len_s.parse::<u64>()) else {
+                return err(http::StatusCode::BAD_REQUEST, "bad mobi range");
+            };
+            if length == 0 || length > 64 * 1024 * 1024 {
+                return err(http::StatusCode::BAD_REQUEST, "empty or oversized mobi image");
+            }
+            let Ok(mut f) = File::open(&file_path) else {
+                return err(http::StatusCode::NOT_FOUND, "book not found");
+            };
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                return err(http::StatusCode::NOT_FOUND, "seek failed");
+            }
+            let mut buf = Vec::with_capacity(length as usize);
+            if f.take(length).read_to_end(&mut buf).is_err() || buf.is_empty() {
+                return err(http::StatusCode::NOT_FOUND, "read failed");
+            }
+            let m = sniff_image_mime(&buf, "");
+            (buf, m)
+        }
+        "epub" => {
+            let entry_href = percent_decode(&tail);
+            let Ok(buf) = epub::read_entry(&file_path, &entry_href) else {
+                return err(http::StatusCode::NOT_FOUND, "epub asset not found");
+            };
+            let m = sniff_image_mime(&buf, &entry_href);
+            (buf, m)
+        }
+        _ => return err(http::StatusCode::NOT_FOUND, "unknown page source"),
+    };
+
     http::Response::builder()
+        .status(http::StatusCode::OK)
         .header("content-type", mime)
-        // Ảnh trang được cache theo URL: lật tới-lui không tải lại.
         .header("cache-control", "public, max-age=86400")
-        // Cho fetch() (vd thu nhỏ thumbnail) đọc được từ origin tauri://.
         .header("access-control-allow-origin", "*")
         .body(bytes)
         .unwrap()
@@ -609,10 +643,16 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        // v0.3.9: trang ảnh CBZ nạp qua URL thật (mio-page://) thay vì
-        // base64 qua invoke — xem page_response ở trên.
-        .register_uri_scheme_protocol("mio-page", |_ctx, request| {
-            page_response(request.uri())
+        .register_asynchronous_uri_scheme_protocol("mio-page", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let uri = request.uri().clone();
+            std::thread::spawn(move || {
+                let resp = {
+                    let state = app.try_state::<AppState>();
+                    page_response(&uri, state.as_deref())
+                };
+                responder.respond(resp);
+            });
         })
         .setup(|app| {
             let dir = app

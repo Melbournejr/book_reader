@@ -1,60 +1,21 @@
 /**
- * Cylinder-curl geometry — v0.3.11, trang giấy cuộn cong thật.
- *
- * Vấn đề gốc (video Thiện gửi 28/11, v0.3.10): `foldGeometry`
- * (src/lib/curl.ts) mô hình cú lật bằng MỘT đường gấp thẳng duy nhất
- * (nếp = đường trung trực grab→point, mặt sau = phản chiếu qua nếp).
- * Một đường gấp thẳng không bao giờ vẽ được giấy đang cuộn khi nhìn
- * gần: toàn bộ phần trang đã nhấc lên là MỘT tấm phẳng cứng (phản
- * chiếu nguyên khối), nếp là một đường sắc như dao cạo, và mặt sau bị
- * xoay nguyên khối một góc lớn (π − 2α với α là góc nếp gấp) nên hình
- * trên trang trông như bị xéo/biến dạng. Đó là trần của mô hình —
- * chỉnh easing hay cung lật bao nhiêu cũng không vượt qua được.
- * (So sánh đường kéo desktop ↔ bản web: hai đường kéo giống hệt nhau
- * về ánh xạ điểm cầm — cùng grab = chỗ tay bấm kẹp 12% khỏi gáy, cùng
- * mirror, cùng clampDragPoint, cùng ngưỡng 9px, cùng luật thả tay —
- * và cùng dùng foldGeometry; bản web chỉ "nhìn ngon hơn" vì Thiện
- * chưa bao giờ giữ lá web đứng yên giữa chừng rồi dí máy quay vào
- * nếp gấp như video này. Mô hình mới ở đây thay cho cả hai.)
- *
- * Mô hình mới: cylinder curl (mô hình cuộn trụ chuẩn mà các thư viện
- * page-flip dùng — cùng họ với Android PageCurl / StPageFlip).
- * Trang giấy là một mặt cong quấn quanh một hình trụ bán kính R:
- * - Đường tiếp tuyến (tangent line) là chỗ giấy rời khỏi chồng giấy;
- *   nó KHÔNG phải đường trung trực grab→point mà được tính từ bảo
- *   toàn độ dài cung: góc giấy đã nhấc lên có độ dài cung s_g thỏa
- *   s_g − R·sin(s_g/R) = δ (δ = quãng góc đã kéo), hoặc s_g =
- *   (δ + Rπ)/2 khi góc đã quấn quá nửa vòng (góc nằm trên mặt phẳng
- *   đã lật). Nhờ đó góc giấy (điểm cầm) hạ cánh ĐÚNG vào điểm tay
- *   (point) ở mọi tư thế — kiểm bằng test v0311.
- * - Vùng uốn là một dải cong có bán kính hữu hạn R (không phải đường
- *   gấp sắc): giấy quấn quanh trụ với góc quấn θ = s/R, tăng dần từ 0
- *   (phẳng, ở đường tiếp tuyến) tới π (lật hẳn). Vẽ bằng N dải
- *   (strip), mỗi dải là một mặt phẳng cứng xoay một góc θ_i — góc
- *   tăng dần dọc theo dải nên hình trên trang UỐN dần (gần nếp còn
- *   gần như thẳng đứng, gần mép tự do đã xoay nhiều), không còn xoay
- *   nguyên khối một góc lớn, không còn xéo.
- * - Mỗi dải là một phép quay cứng thuần túy (ma trận trực giao,
- *   định thức +1, không shear/scale) — test v0311 kiểm từng dải.
- * - Bán kính R co lại về 0 khi lật gần xong (tiến độ > 85%): giấy
- *   đáp phẳng xuống chồng giấy, tư thế cuối khớp chính xác với
- *   spread đích (không còn cú "rơi" 2R khi finishFlip đổi spread).
- *   Lúc bắt đầu R giữ nguyên (không co về 0) để góc quấn → 0 một
- *   cách liên tục theo luật bóc giấy (s_g ~ (6R²δ)^(1/3)).
- *
- * Ba vùng của trang (theo khoảng cách cung s từ đường tiếp tuyến):
- * - s < 0: còn phẳng trên chồng giấy, mặt trước (1 dải phẳng).
- * - 0 ≤ s ≤ Rπ: vùng uốn, quấn quanh trụ (N dải cong).
- * - s > Rπ: đã lật hẳn, phẳng ở độ cao 2R, mặt sau (1 dải phẳng).
- *
- * Module này thuần túy (không DOM, không React) để test số được bằng
- * Node. CurlLeaf.tsx chỉ việc lấy danh sách dải + ma trận rồi viết
- * style vào DOM từng frame (giữ nguyên cơ chế imperative update).
+ * Cylinder-curl geometry — mô hình trang giấy cuộn trụ vật lý thật:
+ * - Bảo toàn độ dài cung (arc-length peeling): góc giấy bám đúng tay/quỹ đạo.
+ * - Vùng uốn chia thành 16 lát mịn (≤ 11.25°/lát), mỗi lát là phép quay
+ *   cứng 3D trực giao (det = +1, không shear/biến dạng).
+ * - Phân mặt trực tiếp trong không gian phối cảnh 3D (camera ray dot product
+ *   `N · (Eye - Center)`): mỗi lát ở mọi thời điểm chỉ hiển thị ĐÚNG 1 mặt
+ *   (`visibleFace: "front" | "back"`), và mặt sau tích hợp sẵn phép lật
+ *   `[-T, u, -N]` vào `renderBackMatrix3d` — loại bỏ hoàn toàn sự phụ thuộc
+ *   vào `backface-visibility: hidden` của trình duyệt (vốn bị `overflow:hidden`
+ *   hoặc `clip-path` ép phẳng gây lỗi chữ soi gương sau 90°).
+ * - Chồng mép subpixel (`0.5px`) trong cùng mặt phẳng tiếp tuyến giúp triệt
+ *   tiêu khe hở khử răng cưa giữa các lát mà không dịch chuyển dù 0.001px nội dung.
+ * - Chiếu sáng hình trụ vật lý (`shadeLight`) theo góc quấn θ + bóng đổ lồi
+ *   (convex hull) không tự cắt.
  */
 
 import type { Pt } from "./curl";
-
-const TAU = Math.PI * 2;
 
 const clamp = (v: number, lo: number, hi: number) =>
   Math.min(hi, Math.max(lo, v));
@@ -96,38 +57,83 @@ function clipHalfPlane(
   return out;
 }
 
+/** Bao lồi 2D (Andrew's monotone chain) cho tập điểm nhỏ (≤ 12 điểm) để
+ *  đa giác bóng đổ luôn kín, lồi, không bao giờ tự cắt hình nơ. */
+function convexHull2D(pts: Pt[]): Pt[] {
+  if (pts.length <= 2) return pts.slice();
+  const sorted = pts
+    .slice()
+    .sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+  const cross = (o: Pt, a: Pt, b: Pt) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: Pt[] = [];
+  for (const p of sorted) {
+    while (
+      lower.length >= 2 &&
+      cross(lower[lower.length - 2]!, lower[lower.length - 1]!, p) <= 1e-6
+    ) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Pt[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i]!;
+    while (
+      upper.length >= 2 &&
+      cross(upper[upper.length - 2]!, upper[upper.length - 1]!, p) <= 1e-6
+    ) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
 export interface CurlStrip {
   /** Khoảng cung s của dải (độ dài cung từ đường tiếp tuyến). */
   s0: number;
   s1: number;
   /** Góc quấn ở giữa dải (radian): 0 = phẳng, π = lật hẳn. */
   theta: number;
-  /** "front" | "back" | "both" — dải uốn có cả 2 mặt (trình duyệt tự
-   *  chọn mặt theo góc qua backface-visibility), 2 dải phẳng chỉ 1 mặt. */
+  /** Nhãn vùng vật chất ("front" | "back" | "both"). */
   faces: "front" | "back" | "both";
-  /** Kích thước dải trong hệ tọa độ cục bộ (px): rộng = độ dài cung,
-   *  cao = độ dài dọc theo đường tiếp tuyến. */
+  /** Mặt thực sự hướng về phía người đọc trong không gian phối cảnh 3D:
+   *  luôn chỉ 1 mặt duy nhất ("front" hoặc "back"), không bao giờ hiện ngược. */
+  visibleFace: "front" | "back";
+  /** Kích thước hình học chuẩn của dải (px): rộng = b - a, cao = stripH. */
   w: number;
   h: number;
-  /** Ma trận 3D (CSS matrix3d) đặt dải vào đúng vị trí/orientation. */
+  /** Chiều rộng render thực tế trên DOM (đã cộng chồng mép subpixel ~0.5px). */
+  renderW: number;
+  /** Ma trận 3D chuẩn (CSS matrix3d) cho mặt trước không đệm. */
   matrix3d: string;
   /** Ma trận 3D dạng số (16 số, column-major) — để test áp dụng. */
   matrix: number[];
+  /** Ma trận 3D render thực tế cho mặt trước (đã bù chồng mép subpixel). */
+  renderFrontMatrix3d: string;
+  /** Ma trận 3D render thực tế cho mặt sau (`[-T, u, -N]`, đã tích hợp sẵn
+   *  phép lật 180° quanh tâm lát nên không cần `rotateY(180deg)` hay
+   *  `backface-visibility: hidden`). */
+  renderBackMatrix3d: string;
   /** Đa giác clip trong hệ tọa độ cục bộ của dải (px). */
   clip: Pt[];
-  /** Ma trận 2D (CSS matrix) đặt bản sao trang vào đúng lát cắt. */
+  /** Ma trận 2D chuẩn đặt bản sao trang mặt trước. */
   contentMatrix: string;
   /** Ma trận 2D dạng số [a, b, c, d, e, f] — để test áp dụng. */
   content: number[];
-  /** Ma trận 2D cho MẶT SAU (bản sao trang đích): khác mặt trước vì
-   *  mặt sau là phía ngược của cùng tờ giấy — điểm ảnh (px, py) của
-   *  mặt sau nằm ở cùng điểm vật chất với điểm ảnh (cellW − px, py)
-   *  của mặt trước (soi gương ngang), và mặt sau còn xoay 180° quanh
-   *  trục dọc của dải (rotateY) để ngửa về phía người xem. Hai phép
-   *  soi gương này hợp lại thành ma trận dưới (xem CurlLeaf.tsx). */
+  /** Ma trận 2D chuẩn cho mặt sau (khi đi kèm phép lật ngang tâm lát). */
   contentBackMatrix: string;
   /** Ma trận 2D mặt sau dạng số [a, b, c, d, e, f]. */
   contentBack: number[];
+  /** Ma trận 2D render thực tế cho mặt trước & mặt sau (khớp `renderW`). */
+  renderContentMatrix: string;
+  renderContentBackMatrix: string;
+  /** Cường độ chiếu sáng hình trụ của lát: > 0 là ánh sáng phản quang trên
+   *  sống cuộn, < 0 là bóng râm hõm/gầm giấy, = 0 khi phẳng. */
+  shadeLight: number;
   /** Tâm dải trong hệ tọa độ spread (để test + bóng đổ). */
   center: Pt;
   /** Độ cao z của tâm dải (px) — để test + bóng đổ. */
@@ -149,19 +155,15 @@ export interface CurlGeometry {
   progress: number;
   /** 0..1: độ mạnh của uốn để shading (0 ở 2 đầu, 1 giữa chừng). */
   depth: number;
-  /** Đa giác bóng đổ (hình chiếu của phần đã nhấc lên, tọa độ spread). */
+  /** Đa giác bóng đổ lồi, không tự cắt (tọa độ spread). */
   shadowPoly: Pt[];
-  /** Độ lệch của bóng đổ (px, tọa độ spread): bóng rơi lệch về phía
-   *  mép tự do (out) + hơi xuống dưới — giống bóng đổ mềm của giấy
-   *  nhấc lên khỏi mặt bàn. */
+  /** Độ lệch của bóng đổ (px, tọa độ spread). */
   shadowOffset: Pt;
-  /** Độ đậm của bóng đổ 0..1 (đậm dần giữa chừng, theo depth). */
+  /** Độ đậm của bóng đổ 0..1. */
   shadowOpacity: number;
   /** Điểm trên đường gờ sáng (đỉnh sóng uốn, s = Rπ/2) + hướng u. */
   crest: Pt;
   crestDir: Pt;
-  /** Khoảng cung s của trang (để lá quyết định gờ/bóng có nằm trên
-   *  trang không) + độ dài cung tới góc giấy. */
   sMin: number;
   sMax: number;
   sG: number;
@@ -170,22 +172,22 @@ export interface CurlGeometry {
 export interface CurlOptions {
   /** Bán kính trụ mong muốn (px). Mặc định theo chiều rộng trang. */
   radius?: number;
-  /** Số dải trong vùng uốn. Mặc định 12 (mỗi dải quấn 15°). */
+  /** Số dải trong vùng uốn. Mặc định 16 (mỗi dải quấn ≤ 11.25°). */
   strips?: number;
+  /** Khoảng cách phối cảnh CSS perspective (px, mặc định 1600). */
+  perspective?: number;
+  /** Kích thước sân khấu spread (px) để đặt tâm mắt phối cảnh chính xác. */
+  stageW?: number;
+  stageH?: number;
 }
 
-export const CURL_STRIP_COUNT = 12;
-/** Góc quấn tối đa của vùng uốn (nửa vòng). Vượt quá thì giấy đã lật
- *  hẳn và nằm phẳng ở mặt sau. */
+export const CURL_STRIP_COUNT = 16;
 export const CURL_MAX_WRAP = Math.PI;
-/** Tiến độ bắt đầu co bán kính để giấy đáp phẳng (85% → 100%). */
 export const CURL_RELAX_FROM = 0.85;
 
 /**
  * Bán kính trụ theo tiến độ lật: giữ nguyên trong phần lớn cú lật,
  * co mượt về 0 ở 15% cuối để giấy đáp phẳng, khớp spread đích.
- * (Không co về 0 ở đầu lật: góc quấn lúc đó → 0 theo luật bóc giấy,
- * không có điểm kỳ dị.)
  */
 export function curlRadiusAt(
   radiusPreferred: number,
@@ -196,11 +198,6 @@ export function curlRadiusAt(
 
 /**
  * Độ dài cung s_g từ đường tiếp tuyến tới góc giấy, từ quãng kéo δ.
- * - δ ≤ Rπ: giải s − R·sin(s/R) = δ (bảo toàn độ dài cung; hàm đơn
- *   điệu tăng nên bisection hội tụ — luật bóc giấy: s ~ (6R²δ)^(1/3)
- *   khi δ nhỏ, đường tiếp tuyến rời góc nhanh nhưng liên tục).
- * - δ > Rπ: góc đã quấn quá nửa vòng, nằm trên mặt phẳng đã lật:
- *   s_g = (δ + Rπ)/2 (tuyến tính, không cần giải).
  */
 export function curlArcLength(delta: number, radius: number): number {
   if (radius < 0.5 || delta > radius * Math.PI) {
@@ -218,16 +215,12 @@ export function curlArcLength(delta: number, radius: number): number {
 }
 
 const fmt = (v: number) => {
-  const r = Math.round(v * 1000) / 1000;
+  const r = Math.round(v * 10000) / 10000;
   return Object.is(r, -0) ? "0" : `${r}`;
 };
 
 /**
- * Vị trí thế giới của một điểm vật chất (s, t) trên giấy đã cuộn:
- * s = độ dài cung từ đường tiếp tuyến (dọc out), t = dọc u, gốc ở
- * đường tiếp tuyến F. Ba vùng: phẳng (s ≤ 0), uốn quanh trụ
- * (0 < s < Rπ), đã lật hẳn (s ≥ Rπ, phẳng ở độ cao 2R).
- * Dùng chung cho curlGeometry và cho test (kiểm góc hạ cánh).
+ * Vị trí thế giới của một điểm vật chất (s, t) trên giấy đã cuộn.
  */
 export function curlPlacePoint(
   tangent: Pt,
@@ -273,10 +266,7 @@ export function curlPlacePoint(
 }
 
 /**
- * Áp ma trận 3D của một dải lên một điểm cục bộ (x, y) của dải (gốc
- * ở góc trên-trái của dải, transform-origin ở tâm) -> tọa độ spread
- * (x, y, z). Chỉ dùng cho test (kiểm góc giấy hạ cánh đúng point,
- * hình vuông không bị xéo...).
+ * Áp ma trận 3D của một dải lên một điểm cục bộ (x, y) của dải -> (x, y, z).
  */
 export function applyStripMatrix(
   strip: CurlStrip,
@@ -294,15 +284,33 @@ export function applyStripMatrix(
 }
 
 /**
- * Hình học cuộn trụ cho một tư thế (grab, point).
- * @param grab  điểm nắm lúc nghỉ (góc trang), tọa độ spread
- * @param point điểm cầm hiện tại (tay/chuột/tween), tọa độ spread
- * @param cell  hình chữ nhật của trang đang lật, tọa độ spread
- * @param mirror điểm đáp (góc phản chiếu qua gáy); null thì ước lượng
- *   quãng lật tối đa = 2 × chiều rộng trang
- * @param opts  bán kính trụ / số dải
- * @returns null khi tư thế suy biến (grab ≈ point, như foldGeometry)
+ * Cường độ chiếu sáng vật lý trên mặt trụ theo góc quấn θ ∈ [0, π]:
+ * - θ = 0 (phẳng trên chồng sách): 0 (giữ nguyên màu trang gốc 100%).
+ * - θ ∈ (0, 0.42): hõm bóng nhẹ nơi giấy bắt đầu nhấc khỏi mặt trang.
+ * - θ ∈ (0.42, 1.40): gờ sáng phản quang mềm dọc sống uộn của tờ giấy.
+ * - θ ∈ (1.40, π): mặt sau cong khuất sáng rồi trả mượt về 0 khi phẳng.
+ * Nhân với `curlStrength` để tự động tắt hẳn về 0 khi R → 0 lúc đáp.
  */
+function computeStripShade(
+  theta: number,
+  faces: CurlStrip["faces"],
+  radius: number,
+  radiusPreferred: number,
+): number {
+  if (faces !== "both" || radius <= 0.5) return 0;
+  const curlStrength = clamp(radius / Math.max(16, radiusPreferred), 0, 1);
+  if (theta < 0.42) {
+    const k = Math.sin((theta / 0.42) * Math.PI);
+    return -0.09 * k * curlStrength;
+  }
+  if (theta < 1.42) {
+    const k = Math.sin(((theta - 0.42) / 1.0) * Math.PI);
+    return 0.20 * k * curlStrength;
+  }
+  const k = Math.sin(((Math.min(Math.PI, theta) - 1.42) / (Math.PI - 1.42)) * Math.PI);
+  return -0.15 * k * curlStrength;
+}
+
 export function curlGeometry(
   grab: Pt,
   point: Pt,
@@ -316,9 +324,6 @@ export function curlGeometry(
   if (len < 2) return null;
   const pull: Pt = { x: dx / len, y: dy / len };
   const out: Pt = { x: -pull.x, y: -pull.y };
-  // u: vuông góc với pull, chọn chiều sao cho (out, u) thuận chiều
-  // với hệ tọa độ màn hình (out × u = +z, để ma trận dải là phép quay
-  // thuần túy, định thức +1 — không mirror, không shear).
   const u: Pt = { x: -out.y, y: out.x };
 
   const delta = len;
@@ -327,18 +332,20 @@ export function curlGeometry(
     : 2 * cell.w;
   const progress = clamp(delta / Math.max(1, deltaMax), 0, 1);
   const radiusPreferred =
-    opts.radius ?? clamp(cell.w * 0.12, 32, 64);
+    opts.radius ?? clamp(cell.w * 0.125, 34, 68);
   const radius = curlRadiusAt(radiusPreferred, progress);
   const stripCount = Math.max(4, opts.strips ?? CURL_STRIP_COUNT);
 
-  // Độ dài cung từ đường tiếp tuyến tới góc giấy.
+  const perspective = opts.perspective ?? 1600;
+  const stageW = opts.stageW ?? Math.max(cell.x + cell.w, cell.w * 2);
+  const stageH = opts.stageH ?? cell.h;
+  const eyeX = stageW / 2;
+  const eyeY = stageH / 2;
+  const eyeZ = perspective;
+
   const sG = curlArcLength(delta, radius);
-  // Đường tiếp tuyến đi qua F, hướng u. F ở phía gáy so với grab
-  // một đoạn s_g dọc theo pull (giấy đã bóc khỏi chồng giấy).
   const F: Pt = { x: grab.x - sG * out.x, y: grab.y - sG * out.y };
 
-  // Đa giác trang trong hệ (s, t): s = khoảng cách cung từ đường
-  // tiếp tuyến dọc out, t = dọc u. Gốc ở F.
   const corners: Pt[] = [
     { x: cell.x, y: cell.y },
     { x: cell.x + cell.w, y: cell.y },
@@ -357,40 +364,63 @@ export function curlGeometry(
   const tC = (tMin + tMax) / 2;
   const stripH = Math.max(1, tMax - tMin);
 
-  // Bản sao trang: góc trên-trái của cell trong hệ (s, t).
   const pageOriginST = toST({ x: cell.x, y: cell.y });
-
   const wrap = radius * CURL_MAX_WRAP;
 
-  // Vị trí + hướng của một điểm vật chất (s, t) trên giấy đã cuộn
-  // (xem curlPlacePoint ở trên).
-  const place = (
-    s: number,
-    t: number,
-  ): {
-    c: Pt;
-    z: number;
-    T: [number, number, number];
-    N: [number, number, number];
-  } => curlPlacePoint(F, out, u, radius, s, t);
+  const place = (s: number, t: number) =>
+    curlPlacePoint(F, out, u, radius, s, t);
+
+  // Xây danh sách các đoạn [a, b] trước để biết lát nào có láng giềng 2 bên.
+  const specs: Array<{
+    a: number;
+    b: number;
+    theta: number;
+    faces: CurlStrip["faces"];
+  }> = [];
+
+  const curlStart = Math.max(0, sMin);
+  const curlEnd = Math.min(wrap, sMax);
+  const curlSpan = curlEnd - curlStart;
+  const hasCurl = radius > 0.5 && wrap > 0.5 && curlSpan > 0.25;
+  const frontEnd = hasCurl ? 0 : Math.min(radius > 0.5 ? wrap : 0, sMax);
+  if (frontEnd - sMin > 0.25) {
+    specs.push({ a: sMin, b: frontEnd, theta: 0, faces: "front" });
+  }
+  if (hasCurl) {
+    const n = Math.max(
+      1,
+      Math.ceil((curlSpan / radius / Math.PI) * stripCount),
+    );
+    for (let i = 0; i < n; i++) {
+      const a = curlStart + (i * curlSpan) / n;
+      const b = curlStart + ((i + 1) * curlSpan) / n;
+      specs.push({ a, b, theta: (a + b) / 2 / radius, faces: "both" });
+    }
+  }
+  const backStart = hasCurl ? Math.max(wrap, sMin) : Math.max(frontEnd, sMin);
+  if (sMax - backStart > 0.25) {
+    specs.push({ a: backStart, b: sMax, theta: Math.PI, faces: "back" });
+  }
+  if (specs.length === 0) {
+    specs.push({
+      a: sMin,
+      b: sMax,
+      theta: delta > 0 ? Math.PI : 0,
+      faces: delta > 0 ? "back" : "front",
+    });
+  }
 
   const strips: CurlStrip[] = [];
+  const SEAM_PAD = 0.55;
 
-  // Một dải vật chất s ∈ [a, b]: tâm s_c, góc θ_c, ma trận 3D, clip,
-  // ma trận nội dung. `faces` quyết định dải vẽ mặt nào.
-  const makeStrip = (
-    a: number,
-    b: number,
-    theta: number,
-    faces: CurlStrip["faces"],
-  ) => {
+  for (let idx = 0; idx < specs.length; idx++) {
+    const { a, b, theta, faces } = specs[idx]!;
     const w = Math.max(0.5, b - a);
     const sC = (a + b) / 2;
     const p = place(sC, tC);
     const [Tx, Ty, Tz] = p.T;
     const [Nx, Ny, Nz] = p.N;
-    // Ma trận 3D (column-major): cột 1 = T, cột 2 = u, cột 3 = N,
-    // cột 4 = tịnh tiến sao cho tâm dải (w/2, h/2) rơi vào C.
+
     const tx = p.c.x - w / 2;
     const ty = p.c.y - stripH / 2;
     const tz = p.z;
@@ -400,86 +430,110 @@ export function curlGeometry(
       Nx, Ny, Nz, 0,
       tx, ty, tz, 1,
     ];
-    const matrix3d =
-      `matrix3d(${matrix.map(fmt).join(", ")})`;
-    // Clip: đa giác trang (hệ s,t) cắt theo dải [a, b], đổi sang hệ
-    // cục bộ của dải (x = s − a, y = t − tMin).
+    const matrix3d = `matrix3d(${matrix.map(fmt).join(", ")})`;
+
+    // Xác định mặt hướng về camera trong không gian 3D có phối cảnh:
+    // Định thức Jacobian trên màn hình tỷ lệ thuận với `N · (Eye - Center)`.
+    const camDot =
+      Nx * (eyeX - p.c.x) + Ny * (eyeY - p.c.y) + Nz * (eyeZ - p.z);
+    const visibleFace: "front" | "back" =
+      faces === "front"
+        ? "front"
+        : faces === "back"
+          ? "back"
+          : camDot >= 0
+            ? "front"
+            : "back";
+
+    // Đệm chồng mép subpixel ở các ranh giới nội bộ giữa các lát kề nhau
+    // trong CÙNG mặt phẳng tiếp tuyến của lát — không dịch chuyển dù 0.001px
+    // vị trí thế giới của bất kỳ điểm ảnh nào, chỉ khép kín khe anti-aliasing.
+    const padL = idx > 0 ? SEAM_PAD : 0;
+    const padR = idx < specs.length - 1 ? SEAM_PAD : 0;
+    const aPad = a - padL;
+    const bPad = b + padR;
+    const renderW = Math.max(0.5, bPad - aPad);
+    const deltaS = (aPad + bPad) / 2 - sC;
+    const cxPad = p.c.x + deltaS * Tx;
+    const cyPad = p.c.y + deltaS * Ty;
+    const czPad = p.z + deltaS * Tz;
+    const rTx = cxPad - renderW / 2;
+    const rTy = cyPad - stripH / 2;
+    const rTz = czPad;
+
+    const renderFrontMat = [
+      Tx, Ty, Tz, 0,
+      u.x, u.y, 0, 0,
+      Nx, Ny, Nz, 0,
+      rTx, rTy, rTz, 1,
+    ];
+    // Tích hợp sẵn rotateY(180deg) quanh tâm lát: [T, u, N] * diag(-1, 1, -1) = [-T, u, -N].
+    const renderBackMat = [
+      -Tx, -Ty, -Tz, 0,
+      u.x, u.y, 0, 0,
+      -Nx, -Ny, -Nz, 0,
+      rTx, rTy, rTz, 1,
+    ];
+    const renderFrontMatrix3d = `matrix3d(${renderFrontMat.map(fmt).join(", ")})`;
+    const renderBackMatrix3d = `matrix3d(${renderBackMat.map(fmt).join(", ")})`;
+
     let poly = cornersST;
     poly = clipHalfPlane(poly, a, 0, 1, 0, true);
     poly = clipHalfPlane(poly, b, 0, 1, 0, false);
     const clip = poly.map((pt) => ({ x: pt.x - a, y: pt.y - tMin }));
-    // Ma trận nội dung: bản sao trang (góc trên-trái tại pageOriginST)
-    // đặt vào hệ cục bộ của dải. Ánh xạ (px, py) -> (s, t):
-    //   s = s0page + px·out.x + py·out.y
-    //   t = t0page + px·u.x + py·u.y
-    // rồi đổi sang hệ cục bộ (x = s − a, y = t − tMin).
+
     const content = [
       out.x, u.x, out.y, u.y,
       pageOriginST.x - a, pageOriginST.y - tMin,
     ];
     const contentMatrix = `matrix(${content.map(fmt).join(", ")})`;
-    // Ma trận nội dung MẶT SAU: điểm ảnh (px, py) của mặt sau nằm ở
-    // cùng điểm vật chất với điểm ảnh (cellW − px, py) của mặt trước
-    // (soi gương ngang qua tờ giấy), và mặt sau còn xoay 180° quanh
-    // trục dọc dải (rotateY) nên x của nó bị lật thành (w − x) — hai
-    // phép lật hợp lại thành ma trận này (xem CurlLeaf.tsx).
+
     const contentBack = [
       out.x, -u.x, -out.y, u.y,
       w - pageOriginST.x + a - cell.w * out.x,
       pageOriginST.y - tMin + cell.w * u.x,
     ];
     const contentBackMatrix = `matrix(${contentBack.map(fmt).join(", ")})`;
+
+    const renderContent = [
+      out.x, u.x, out.y, u.y,
+      pageOriginST.x - aPad, pageOriginST.y - tMin,
+    ];
+    const renderContentBack = [
+      out.x, -u.x, -out.y, u.y,
+      renderW - pageOriginST.x + aPad - cell.w * out.x,
+      pageOriginST.y - tMin + cell.w * u.x,
+    ];
+
     strips.push({
       s0: a,
       s1: b,
       theta,
       faces,
+      visibleFace,
       w,
       h: stripH,
+      renderW,
       matrix3d,
       matrix,
+      renderFrontMatrix3d,
+      renderBackMatrix3d,
       clip,
       contentMatrix,
       content,
       contentBackMatrix,
       contentBack,
+      renderContentMatrix: `matrix(${renderContent.map(fmt).join(", ")})`,
+      renderContentBackMatrix: `matrix(${renderContentBack.map(fmt).join(", ")})`,
+      shadeLight: computeStripShade(theta, faces, radius, radiusPreferred),
       center: p.c,
       z: p.z,
     });
-  };
-
-  // 1 · phần còn phẳng (s < 0): 1 dải phẳng, chỉ mặt trước.
-  if (sMin < -0.5) {
-    makeStrip(sMin, 0, 0, "front");
-  }
-  // 2 · vùng uốn (0 ≤ s ≤ Rπ): N dải, mỗi dải quấn π/N, cả 2 mặt.
-  // Chỉ tạo dải tới hết vật chất của trang (sMax) — dải vượt quá
-  // trang có clip rỗng, chỉ tốn DOM. Số dải chọn theo GÓC (mỗi dải
-  // quấn tối đa π/N) chứ không theo độ dài — dải ngắn vẫn mịn, không
-  // có bước góc lớn khi vùng uốn mới hình thành.
-  if (radius > 0.5 && wrap > 1) {
-    const curlEnd = Math.min(wrap, sMax);
-    const n = Math.max(
-      1,
-      Math.ceil((curlEnd / radius / Math.PI) * stripCount),
-    );
-    for (let i = 0; i < n; i++) {
-      const a = (i * curlEnd) / n;
-      const b = ((i + 1) * curlEnd) / n;
-      makeStrip(a, b, (a + b) / 2 / radius, "both");
-    }
-  }
-  // 3 · phần đã lật hẳn (s > Rπ): 1 dải phẳng ở độ cao 2R, mặt sau.
-  if (sMax > wrap + 0.5) {
-    makeStrip(wrap, sMax, Math.PI, "back");
-  }
-  // Trường hợp suy biến (R ≈ 0, giấy đáp phẳng): không có dải uốn,
-  // chỉ còn 2 dải phẳng — vẫn đủ vẽ đúng tư thế cuối.
-  if (strips.length === 0) {
-    makeStrip(sMin, sMax, delta > 0 ? Math.PI : 0, delta > 0 ? "back" : "front");
   }
 
-  // Bóng đổ: hình chiếu (bỏ z) của phần đã nhấc lên (s > 0).
+  // Bóng đổ: cắt phần trang đã nhấc (s >= 0) theo đúng thứ tự đỉnh đa giác,
+  // cộng thêm biên lồi của sống trụ (s = min(sMax, Rπ/2)) rồi lấy bao lồi 2D
+  // để bóng đổ luôn kín, lồi, không bao giờ tự cắt thành hình nơ.
   const projectFlat = (s: number, t: number): Pt => {
     if (s <= 0) return { x: F.x + s * out.x + t * u.x, y: F.y + s * out.y + t * u.y };
     if (s >= wrap) {
@@ -492,28 +546,37 @@ export function curlGeometry(
       y: F.y + radius * Math.sin(th) * out.y + t * u.y,
     };
   };
-  let lifted = cornersST.filter((p) => p.x > 0);
-  // Thêm giao điểm của các cạnh trang với đường tiếp tuyến (s = 0)
-  // để đa giác bóng kín đúng hình.
-  const edgeHits: Pt[] = [];
-  for (let i = 0; i < cornersST.length; i++) {
-    const a = cornersST[i]!;
-    const b = cornersST[(i + 1) % cornersST.length]!;
-    if ((a.x > 0) !== (b.x > 0)) {
-      const t = a.x / (a.x - b.x);
-      edgeHits.push({ x: 0, y: a.y + (b.y - a.y) * t });
+
+  const liftedST = clipHalfPlane(cornersST, 0, 0, 1, 0, true);
+  const shadowCandidates: Pt[] = liftedST.map((pt) => projectFlat(pt.x, pt.y));
+  const bulgeS = Math.min(sMax, wrap * 0.5);
+  if (radius > 1 && bulgeS > 0.5) {
+    const bulgeBand = clipHalfPlane(
+      clipHalfPlane(cornersST, bulgeS - 0.5, 0, 1, 0, true),
+      bulgeS + 0.5,
+      0,
+      1,
+      0,
+      false,
+    );
+    for (const pt of bulgeBand) {
+      shadowCandidates.push(projectFlat(pt.x, pt.y));
     }
   }
-  lifted = [...lifted, ...edgeHits];
+  const hull = convexHull2D(shadowCandidates);
   const shadowPoly =
-    lifted.length >= 3
-      ? lifted.map((p) => projectFlat(p.x, p.y))
-      : [F, { x: F.x + u.x * 10, y: F.y + u.y * 10 }];
+    hull.length >= 3
+      ? hull
+      : [
+          F,
+          { x: F.x + u.x * 10, y: F.y + u.y * 10 },
+          { x: F.x + out.x * 4 + u.x * 5, y: F.y + out.y * 4 + u.y * 5 },
+        ];
 
-  // Đường gờ sáng: đường s = Rπ/2 (θ = 90°, vai của sóng uốn).
   const crestS = wrap / 2;
   const crestPlace = place(crestS, tC);
   const depth = Math.sin(Math.PI * clamp(progress, 0, 1));
+  const relaxFade = 1 - smoothstep(0.88, 1, progress);
 
   return {
     strips,
@@ -525,10 +588,8 @@ export function curlGeometry(
     progress,
     depth,
     shadowPoly,
-    // Bóng rơi lệch về phía mép tự do + hơi xuống dưới; đậm dần
-    // giữa chừng (cùng công thức với bản gấp thẳng cũ).
-    shadowOffset: { x: out.x * 10, y: out.y * 10 + 6 },
-    shadowOpacity: 0.16 + 0.4 * depth,
+    shadowOffset: { x: out.x * 9 * relaxFade, y: (out.y * 9 + 5) * relaxFade },
+    shadowOpacity: (0.12 + 0.34 * depth) * relaxFade,
     crest: crestPlace.c,
     crestDir: u,
     sMin,

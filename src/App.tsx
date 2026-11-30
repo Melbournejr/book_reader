@@ -23,6 +23,7 @@ import FolderTree from "./components/FolderTree";
 import SourcesView from "./components/SourcesView";
 import UpdateBanner from "./components/UpdateBanner";
 import { readFileBytes } from "./lib/files";
+import { prepareEpubChapterHtml } from "./lib/epub";
 import { pageUrl } from "./lib/pageUrl";
 import { searchTextPages, stripHtml } from "./lib/search";
 import { downscaleDataUrl } from "./lib/thumbs";
@@ -218,28 +219,51 @@ export default function App() {
       .catch(() => setLocalBooks([]));
   }, []);
 
+  const historyRef = useRef<HistoryEntry[]>([]);
+  historyRef.current = history;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const openRef = useRef<OpenBook>(null);
+  openRef.current = open;
+
   const saveProgress = useCallback(
-    async (id: string, page: number, totalPages: number, extra: Partial<HistoryEntry> = {}) => {
-      const entry = history.find((h) => h.id === id);
-      const base: Record<string, unknown> = {
+    async (
+      id: string,
+      page: number,
+      totalPages: number,
+      extra: Partial<HistoryEntry> = {},
+      refreshUi = true,
+    ) => {
+      const entry = historyRef.current.find((h) => h.id === id);
+      const percent = totalPages > 0 ? page / Math.max(1, totalPages - 1) : 0;
+      const now = Date.now();
+      const status = page >= totalPages - 1 && totalPages > 0 ? "done" : "reading";
+      const base: HistoryEntry = {
         id,
-        source: extra.source ?? entry?.source ?? "local",
+        source: (extra.source ?? entry?.source ?? "local") as HistoryEntry["source"],
         path: extra.path ?? entry?.path ?? null,
         telegram_file_id: extra.telegram_file_id ?? entry?.telegram_file_id ?? null,
         telegram_msg_id: extra.telegram_msg_id ?? entry?.telegram_msg_id ?? null,
-        title: extra.title ?? entry?.title ?? title,
+        title: extra.title ?? entry?.title ?? titleRef.current,
         format: extra.format ?? entry?.format ?? "cbz",
         current_page: page,
         total_pages: totalPages,
         chapter: extra.chapter ?? entry?.chapter ?? null,
-        percent: totalPages > 0 ? page / Math.max(1, totalPages - 1) : 0,
-        last_read: Date.now(),
-        status: page >= totalPages - 1 && totalPages > 0 ? "done" : "reading",
+        percent,
+        last_read: now,
+        status,
+        file_exists: entry?.file_exists ?? true,
       };
-      await api.historySave(base);
-      void reloadHistory();
+      // Cập nhật sẵn trong bộ nhớ ref để các lần lật kế tiếp đọc đúng metadata
+      // mà KHÔNG gọi setHistory gây re-render toàn App + Reader giữa lúc lật.
+      historyRef.current = [
+        base,
+        ...historyRef.current.filter((h) => h.id !== id),
+      ];
+      await api.historySave(base as unknown as Record<string, unknown>);
+      if (refreshUi) void reloadHistory();
     },
-    [history, title],
+    [reloadHistory],
   );
 
   // Dịch mã lỗi từ các bộ đọc (PDF/MOBI/CBR) thành câu báo rõ cho người đọc.
@@ -329,35 +353,67 @@ export default function App() {
           format: "cbz",
         });
       } else if (meta.format === "epub") {
+        // Nạp lười từng chương EPUB: chỉ tải mục lục + chương đang mở (startPage,
+        // startPage+1) thay vì đọc tuần tự hàng trăm chương trước khi hiện trình đọc.
         const toc = await api.epubToc(meta.path);
-        const loaded: ReaderPage[] = [];
-        for (const ch of toc) {
-          const html = await api.epubChapter(meta.path, ch.href);
-          loaded.push({ content: html, isImage: false, label: ch.title });
-        }
+        const total = toc.length;
+        if (total === 0) throw new Error("EPUB không có chương nào đọc được.");
+        const chapterCache = new Map<number, ReaderPage>();
+        const load = async (i: number): Promise<ReaderPage> => {
+          const hit = chapterCache.get(i);
+          if (hit) return hit;
+          const ch = toc[i];
+          if (!ch) throw new Error("Chương không tồn tại");
+          const rawHtml = await api.epubChapter(meta.path, ch.href);
+          const page: ReaderPage = {
+            content: prepareEpubChapterHtml(rawHtml, meta.path, ch.href),
+            isImage: false,
+            label: ch.title,
+          };
+          chapterCache.set(i, page);
+          return page;
+        };
+        const firstIndices = [startPage, startPage + 1].filter(
+          (i) => i >= 0 && i < total,
+        );
+        const first = await Promise.all(firstIndices.map(load));
+        const initialPages: (ReaderPage | null)[] = Array(total).fill(null);
+        first.forEach((p, k) => {
+          initialPages[firstIndices[k]!] = p;
+        });
         setReader({
-          total: loaded.length,
-          initialPages: loaded,
-          loadPage: async (i) => loaded[i],
-          // Sách chữ: tìm trong text các chương (đã bóc thẻ HTML).
+          total,
+          initialPages,
+          loadPage: load,
           searchApi: {
-            search: async (query, onProgress) => {
-              const texts = loaded.map((p) => ({ label: p.label, text: stripHtml(p.content) }));
-              return searchTextPages(texts, query, onProgress);
+            search: async (query, onProgress, signal) => {
+              const texts: { label: string; text: string }[] = [];
+              for (let i = 0; i < total; i++) {
+                if (signal.aborted) break;
+                const p = await load(i);
+                texts.push({ label: p.label, text: stripHtml(p.content) });
+                onProgress(i + 1, total);
+              }
+              return searchTextPages(texts, query);
             },
           },
-          // Sách chữ: lưới trang hiện danh sách chương thay vì ảnh.
-          thumbApi: { thumb: null, chapterTitles: loaded.map((p) => p.label) },
+          thumbApi: { thumb: null, chapterTitles: toc.map((c) => c.title) },
         });
         setInitialSettings(await loadSettings(meta.id));
         setTitle(meta.name);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(meta.id, startPage, loaded.length, {
-          source: "local",
-          path: meta.path,
-          title: meta.name,
-          format: "epub",
-        });
+        await saveProgress(
+          meta.id,
+          startPage,
+          total,
+          {
+            source: "local",
+            path: meta.path,
+            title: meta.name,
+            format: "epub",
+          },
+          false,
+        );
       } else if (meta.format === "pdf") {
         // pdf.js nặng (~500KB) nên chỉ nạp khi mở PDF, như GramJS chỉ nạp
         // khi mở tab Telegram — app mở lên vẫn nhẹ.
@@ -416,14 +472,13 @@ export default function App() {
         // loadPage của sách lười đã trả ReaderPage (HTML + ảnh của
         // đúng trang đó đã chuyển base64, cache LRU 16 ảnh).
         const load = async (i: number): Promise<ReaderPage> => book.loadPage(i);
-        const first = await Promise.all(
-          [startPage, startPage + 1, startPage + 2]
-            .filter((i) => i < total)
-            .map(load),
+        const firstIndices = [startPage, startPage + 1].filter(
+          (i) => i >= 0 && i < total,
         );
+        const first = await Promise.all(firstIndices.map(load));
         const initialPages: (ReaderPage | null)[] = Array(total).fill(null);
         first.forEach((p, k) => {
-          initialPages[startPage + k] = p;
+          initialPages[firstIndices[k]!] = p;
         });
         setReader({
           total,
@@ -437,12 +492,18 @@ export default function App() {
         setInitialSettings(await loadSettings(meta.id));
         setTitle(book.title);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(meta.id, startPage, total, {
-          source: "local",
-          path: meta.path,
-          title: book.title,
-          format: "mobi",
-        });
+        await saveProgress(
+          meta.id,
+          startPage,
+          total,
+          {
+            source: "local",
+            path: meta.path,
+            title: book.title,
+            format: "mobi",
+          },
+          false,
+        );
       } else if (meta.format === "cbr") {
         const { openCbr } = await import("./lib/cbr");
         const bytes = await readFileBytes(meta.path, meta.size);
@@ -599,7 +660,50 @@ export default function App() {
     await openLocal(meta);
   };
 
+  const progressSaveTimerRef = useRef<number | null>(null);
+  const pendingProgressRef = useRef<{ id: string; page: number; total: number } | null>(null);
+
+  const flushPendingProgress = useCallback(() => {
+    if (progressSaveTimerRef.current !== null) {
+      window.clearTimeout(progressSaveTimerRef.current);
+      progressSaveTimerRef.current = null;
+    }
+    const p = pendingProgressRef.current;
+    pendingProgressRef.current = null;
+    if (p) {
+      void saveProgress(p.id, p.page, p.total, {}, false);
+    }
+  }, [saveProgress]);
+
+  const handleReaderProgress = useCallback(
+    (page: number, totalPages: number) => {
+      const curOpen = openRef.current;
+      if (!curOpen) return;
+      const id = curOpen.kind === "local" ? curOpen.meta.id : `tg:${curOpen.file.file_id}`;
+      if (sessionRef.current) {
+        sessionRef.current.maxPage = Math.max(sessionRef.current.maxPage, page);
+      }
+      pendingProgressRef.current = { id, page, total: totalPages };
+      if (progressSaveTimerRef.current !== null) {
+        window.clearTimeout(progressSaveTimerRef.current);
+      }
+      progressSaveTimerRef.current = window.setTimeout(() => {
+        progressSaveTimerRef.current = null;
+        const p = pendingProgressRef.current;
+        pendingProgressRef.current = null;
+        if (p) void saveProgress(p.id, p.page, p.total, {}, false);
+      }, 250);
+    },
+    [saveProgress],
+  );
+
+  const handleTtsTextForPage = useCallback(
+    (page: number) => ttsTextRef.current?.(page) ?? Promise.resolve(null),
+    [],
+  );
+
   const closeReader = useCallback(() => {
+    flushPendingProgress();
     cleanupRef.current?.();
     cleanupRef.current = null;
     ttsTextRef.current = null;
@@ -610,7 +714,12 @@ export default function App() {
     setReader(null);
     void reloadHistory();
     void reloadBookmarkCount();
-  }, [reloadHistory, reloadBookmarkCount]);
+  }, [flushPendingProgress, reloadHistory, reloadBookmarkCount]);
+
+  const handleOpenStatsFromReader = useCallback(() => {
+    closeReader();
+    setScreen("stats");
+  }, [closeReader]);
 
   // Thông tin sách cho menu ⋯ trong trình đọc.
   const bookInfo = useMemo(() => {
@@ -709,25 +818,15 @@ export default function App() {
             loadPage={reader.loadPage}
             startPage={open.startPage}
             rtl={readerRtl}
-            onProgress={(page, total) => {
-              const id =
-                open.kind === "local" ? open.meta.id : `tg:${open.file.file_id}`;
-              if (sessionRef.current) {
-                sessionRef.current.maxPage = Math.max(sessionRef.current.maxPage, page);
-              }
-              void saveProgress(id, page, total);
-            }}
+            onProgress={handleReaderProgress}
             onClose={closeReader}
             searchApi={reader.searchApi}
             thumbApi={reader.thumbApi}
             initialSettings={initialSettings}
             jumpRequest={jumpRequest}
-            ttsTextForPage={(page) => ttsTextRef.current?.(page) ?? Promise.resolve(null)}
+            ttsTextForPage={handleTtsTextForPage}
             bookInfo={bookInfo}
-            onOpenStats={() => {
-              closeReader();
-              setScreen("stats");
-            }}
+            onOpenStats={handleOpenStatsFromReader}
           />
         ) : screen === "library" ? (
           <Library

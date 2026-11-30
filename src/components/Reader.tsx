@@ -249,22 +249,25 @@ export default function Reader({
   // cần chạy lại mỗi khi cache đổi (trang vừa nạp xong thì không thử
   // lại nữa). Trước đây giá trị bị bỏ (chỉ dùng setter).
   const [cacheVersion, setCacheVersion] = useState(0);
+  const cacheDirtyRef = useRef(false);
 
   // ---- v0.3.4: tỉ lệ thật của từng trang ảnh (rộng/cao) ----
-  // Trước đây spread rộng cố định 1200px, mỗi slot chia đôi đúng 600px,
-  // ảnh truyện cao (tỉ lệ ~0.7) thì `object-fit: contain` để lại 2 dải
-  // đen to 2 bên mỗi trang — gộp lại thành khe đen lớn ở gáy (ảnh Thiện
-  // gửi) và spread 1200px * scale còn tràn ngang cửa sổ. Giờ mỗi slot ôm
-  // đúng tỉ lệ ảnh: rộng = tỉ lệ * chiều cao spread, 2 trang khít nhau
-  // ở gáy, không còn dải đen thừa.
+  // Đang giữa cú lật (`busyRef.current`) thì chỉ ghi vào map, hoãn tăng
+  // state tới khi đáp xong (`flushDeferredUpdates`) để không đổi bề rộng
+  // slot hay re-render giữa lúc lá đang bay.
   const aspectRef = useRef(new Map<number, number>());
+  const aspectDirtyRef = useRef(false);
   const [, setAspectVersion] = useState(0);
   const noteAspect = useCallback((index: number, w: number, h: number) => {
     if (!w || !h) return;
     const a = w / h;
     if (aspectRef.current.get(index) !== a) {
       aspectRef.current.set(index, a);
-      setAspectVersion((v) => v + 1);
+      if (busyRef.current) {
+        aspectDirtyRef.current = true;
+      } else {
+        setAspectVersion((v) => v + 1);
+      }
     }
   }, []);
 
@@ -341,53 +344,53 @@ export default function Reader({
   // thành công; nội dung trang ổn định trong 1 lần mở sách nên không
   // cần dọn (mở sách khác thì component mount lại, ref reset).
   const decodedRef = useRef(new Set<number>());
-  // v0.3.12: ảnh đã giải mã được GIỮ SỐNG (xem lib/warmImages.ts) —
-  // lookahead decode xong mà thả Image thì GC thu hồi bitmap, lần
-  // mount <img> sau lại phải fetch qua protocol + decode lại nên slot
-  // trang đích đen ~200ms lúc lật bắt đầu (video 28/11). Giữ tối đa
-  // 8 ảnh (LRU): đủ spread hiện tại + lookahead 2 hướng + mặt lá.
-  const warmImagesRef = useRef(new WarmImageCache(8));
-  // v0.3.8: dedup các lần nạp đang chờ theo trang (bản web: pendingRef) —
-  // trang đang inflight thì caller chờ đúng promise đó thay vì tiến hành
-  // với trang trống (xem PendingMap, src/lib/pending.ts).
+  // Giữ tối đa 24 bitmap đã giải mã (LRU): phủ dư spread hiện tại + 2 spread
+  // tới + 2 spread lui + mặt lá, đảm bảo mount <img> vẽ ngay trong 0ms.
+  const warmImagesRef = useRef(new WarmImageCache(24));
   const pendingRef = useRef(new PendingMap());
   const busyRef = useRef(false);
+  /** Đích của cú lật tự động đang bay (null nếu đang nghỉ hoặc đang kéo tay).
+   *  Cho phép bấm phím/nút liên tiếp mà không rơi phím: cú đang bay đáp ngay
+   *  để cú kế tiếp nối vào mượt mà. */
+  const animTargetRef = useRef<number | null>(null);
   const spreadRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
-  // ---- v0.3.7: lá lật cong thật (port từ bản web) ----
-  // `curl` (state) mount lá + mặt trước/sau; `curlRef` là bản sao cho
-  // các driver (kéo/tween) đọc không cần re-render; `leafRef` là tay
-  // cầm imperative của CurlLeaf (viết style thẳng vào DOM từng frame).
   const [curl, setCurlState] = useState<CurlState | null>(null);
   const curlRef = useRef<CurlState | null>(null);
   const leafRef = useRef<CurlLeafHandle | null>(null);
-  // v0.3.10: 2 mặt lá ĐÓNG BĂNG lúc mount (xem startFlip/beginDragFlip)
-  // — mặt sau không được bật từ placeholder "Đang tải trang…" thành
-  // ảnh thật giữa chừng (1 cú giật khung hình ở v0.3.9). Dọn cùng lúc
-  // với lá ở finishFlip/cancelFlip.
   const leafFacesRef = useRef<{ front: ReactNode; back: ReactNode } | null>(null);
+  const [, setLeafFaceTick] = useState(0);
   const cancelTweenRef = useRef<(() => void) | null>(null);
   const pointRafRef = useRef(0);
   const pendingPointRef = useRef<Pt | null>(null);
-  // Kéo chuột: điểm nắm + điểm đáp (tọa độ spread), vận tốc đã làm mượt
-  // dọc trục lật (để flick-to-turn khi thả), điểm bấm lúc đầu (client
-  // px) để nhận biết chạm nhẹ.
   const dragRef = useRef<DragState | null>(null);
-  // v0.3.8: bấm xuống chưa đủ 9px thì chỉ ghi nhận (chưa mount lá —
-  // bản web: pendingDragRef); vị trí chuột mới nhất để tính điểm giữ
-  // lúc mount; cờ mount đang chờ decode (thả tay giữa chừng thì hủy).
   const pendingDragRef = useRef<PendingDrag | null>(null);
   const latestClientRef = useRef({ x: 0, y: 0 });
   const dragMountingRef = useRef(false);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   const thumbCacheRef = useRef(new ThumbCache(60));
   const settingsSavedRef = useRef(false);
+  const controlsVisibleRef = useRef(controlsVisible);
+  controlsVisibleRef.current = controlsVisible;
 
-  // ---- v0.2.0: toàn màn hình "chìm" ----
+  // ---- v0.2.0: toàn màn hình "chìm" (tránh re-render khi đang lật) ----
   const pokeControls = useCallback(() => {
-    setControlsVisible(true);
+    if (!controlsVisibleRef.current) {
+      controlsVisibleRef.current = true;
+      setControlsVisible(true);
+    }
     if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
-    idleTimerRef.current = window.setTimeout(() => setControlsVisible(false), 2500);
+    const scheduleHide = () => {
+      idleTimerRef.current = window.setTimeout(() => {
+        if (busyRef.current) {
+          scheduleHide();
+          return;
+        }
+        controlsVisibleRef.current = false;
+        setControlsVisible(false);
+      }, 2500);
+    };
+    scheduleHide();
   }, []);
   // Cử động chuột thì hiện cụm nút nổi, để yên ~2.5s thì tự ẩn.
   useEffect(() => {
@@ -453,6 +456,8 @@ export default function Reader({
 
   // `cur` = trang đầu tiên theo thứ tự đọc của spread đang mở.
   const cur = Math.min(spread, Math.max(0, total - 1));
+  const curRef = useRef(cur);
+  curRef.current = cur;
   // Trang ở mỗi bên của spread hiện tại (RTL: trang đọc trước nằm bên
   // PHẢI, trang sau bên TRÁI).
   const curSides = spreadSides(cur, twoPage, rtl, total);
@@ -591,6 +596,20 @@ export default function Reader({
   // hành với trang trống. Trước đây ensure bỏ qua trang inflight rồi
   // trả về ngay, nên flip commit trong khi trang đích chưa có trong
   // cache, nhãn đổi trước còn ảnh cũ giải mã xong sau thì hiện sai.
+  /** Giữ cửa sổ cache gọn (~72 trang quanh vị trí đang đọc) để đọc suốt
+   *  CBZ 2.000 trang hay MOBI 20.000 trang không phình RAM vô hạn. */
+  const pruneCacheAround = useCallback((center: number) => {
+    const map = cacheRef.current;
+    if (map.size <= 72) return;
+    for (const k of map.keys()) {
+      if (Math.abs(k - center) > 28) {
+        map.delete(k);
+        decodedRef.current.delete(k);
+      }
+      if (map.size <= 56) break;
+    }
+  }, []);
+
   const ensure = useCallback(
     async (indices: number[]): Promise<void> => {
       let started = false;
@@ -617,9 +636,16 @@ export default function Reader({
       }
       if (jobs.length === 0) return;
       await Promise.all(jobs);
-      if (started) setCacheVersion((v) => v + 1);
+      pruneCacheAround(curRef.current);
+      if (started) {
+        if (busyRef.current) {
+          cacheDirtyRef.current = true;
+        } else {
+          setCacheVersion((v) => v + 1);
+        }
+      }
     },
-    [loadPage, total],
+    [loadPage, total, pruneCacheAround],
   );
 
   // Lật tới đâu nạp tới đó: spread hiện tại + spread đích.
@@ -629,12 +655,6 @@ export default function Reader({
     void ensure(pages);
   }, [cur, nextSpread, ensure]);
 
-  // v0.3.9: trang hiện tại nạp lỗi thì thử lại sau 1.5s (tối đa 2 lần
-  // mỗi spread). Trước đây trang lỗi thì kẹt ở "Đang tải trang…" cho
-  // tới khi đổi spread — vì effect nạp chỉ chạy khi cur đổi, và ensure
-  // nuốt lỗi nạp không thử lại. Đây là cơ chế gây "trang đen 7 giây"
-  // ở video 2: img chưa decode thì slot đen, không có gì kích hoạt
-  // nạp lại. Giới hạn 2 lần để trang hỏng hẳn không thử lại vô hạn.
   const retryStateRef = useRef({ cur: -1, count: 0 });
   useEffect(() => {
     if (retryStateRef.current.cur !== cur) {
@@ -678,44 +698,57 @@ export default function Reader({
       pages.map(async (p, k) => {
         if (!p?.isImage) return;
         const idx = indices[k]!;
-        // v0.3.10: trang đã giải mã rồi thì bỏ qua — lật không phải
-        // trả giá giải mã lại, và tween không còn việc nặng giữa chừng
-        // (lookahead đã giải mã trước spread đích trong lúc rảnh).
-        // v0.3.12: chỉ bỏ qua khi ảnh còn được GIỮ SỐNG trong warm
-        // cache — trang đã decode mà bị đẩy khỏi warm cache (LRU) thì
-        // decode lại để hâm nóng (cache-hit nên nhanh, chạy nền).
         if (decodedRef.current.has(idx) && warmImagesRef.current.has(p.content)) return;
         try {
           const img = new Image();
+          img.decoding = "async";
           img.src = p.content;
           await img.decode();
           decodedRef.current.add(idx);
           warmImagesRef.current.add(p.content, img);
           noteAspect(idx, img.naturalWidth, img.naturalHeight);
         } catch {
-          // Giải mã lỗi thì cứ lật tiếp, ảnh sẽ hiện khi trình duyệt nạp xong.
+          // Nếu URL protocol lỗi và trang có fallback (cbz_page), nạp luôn
+          // fallback vào cache + warm bitmap để lúc lật không bị nháy đen/trống.
+          if (p.fallback) {
+            try {
+              const dataUrl = await p.fallback();
+              if (dataUrl) {
+                const upgraded: ReaderPage = { ...p, content: dataUrl, fallback: undefined };
+                cacheRef.current.set(idx, upgraded);
+                const img2 = new Image();
+                img2.decoding = "async";
+                img2.src = dataUrl;
+                await img2.decode();
+                decodedRef.current.add(idx);
+                warmImagesRef.current.add(dataUrl, img2);
+                noteAspect(idx, img2.naturalWidth, img2.naturalHeight);
+              }
+            } catch {
+              // Bỏ qua — trình duyệt sẽ tự thử lại khi hiển thị.
+            }
+          }
         }
       }),
     );
   }, [noteAspect]);
 
-  // v0.3.10: LOOKAHEAD — nạp + giải mã TRƯỚC spread kề (tới + lui)
-  // trong lúc đang đọc, khi máy rảnh (300ms sau khi spread yên).
-  // (Effect này phải đặt SAU decodeImages — deps của useEffect tính
-  // ngay lúc render nên dùng biến khai báo sau sẽ lỗi TDZ.)
-  // v0.3.9 lật ngay nhưng decode chạy nền TRONG lúc tween: ensure
-  // xong tăng cacheVersion -> re-render cả Reader giữa chừng, mặt sau
-  // lá bật từ placeholder thành ảnh thật giữa chừng — mỗi cái là 1 cú
-  // giật khung hình. Lookahead dời hết việc nặng ra khỏi tween: lúc
-  // bấm lật, trang đích đã nằm sẵn trong cache + đã giải mã, lá chỉ
-  // việc chạy. Nếu người dùng lật trước khi lookahead chạy xong thì
-  // cú lật vẫn chạy ngay như v0.3.9 (placeholder thay vì đứng hình).
-  // Lật nhanh liên tục thì timeout bị hủy theo mỗi lần đổi spread nên
-  // không tranh việc với tween.
+  // LOOKAHEAD chủ động (50ms sau khi yên): nạp + giải mã trước 2 spread tới
+  // + 1 spread lui để mọi cú lật (kể cả lật nhanh liên tiếp) đều có bitmap
+  // giải mã sẵn trong WarmImageCache(24), không tốn công giải mã giữa cú lật.
   useEffect(() => {
     const t = window.setTimeout(() => {
-      if (busyRef.current) return; // đang lật thì thôi, lật xong effect chạy lại
-      const pages = lookaheadPages(cur, twoPage, rtl, total);
+      if (busyRef.current) return;
+      const baseAhead = lookaheadPages(cur, twoPage, rtl, total);
+      const extra: number[] = [...baseAhead];
+      const next1 = nextSpreadStart(cur, 1, twoPage, rtl, total);
+      const next2 = next1 !== null ? nextSpreadStart(next1, 1, twoPage, rtl, total) : null;
+      if (next2 !== null) {
+        const s2 = spreadSides(next2, twoPage, rtl, total);
+        if (s2.left !== null) extra.push(s2.left);
+        if (s2.right !== null) extra.push(s2.right);
+      }
+      const pages = [...new Set(extra)].filter((p) => p >= 0 && p < total);
       if (pages.length === 0) return;
       void (async () => {
         try {
@@ -725,10 +758,10 @@ export default function Reader({
             pages.map((p) => cacheRef.current.get(p)),
           );
         } catch {
-          // Kệ — lật vẫn chạy, mặt lá hiện placeholder rồi tự nét.
+          // Bỏ qua.
         }
       })();
-    }, 300);
+    }, 50);
     return () => window.clearTimeout(t);
   }, [cur, nextSpread, total, twoPage, rtl, ensure, decodeImages]);
 
@@ -1044,54 +1077,91 @@ export default function Reader({
     pendingPointRef.current = null;
   }, []);
 
+  const flushDeferredUpdates = useCallback(() => {
+    if (aspectDirtyRef.current) {
+      aspectDirtyRef.current = false;
+      setAspectVersion((v) => v + 1);
+    }
+    if (cacheDirtyRef.current) {
+      cacheDirtyRef.current = false;
+      setCacheVersion((v) => v + 1);
+    }
+  }, []);
+
   /** Kết thúc một cú lật: đáp đúng spread đích, dọn lá + khóa lật. */
   const finishFlip = useCallback(
     (next: number) => {
       busyRef.current = false;
+      animTargetRef.current = null;
       cancelPendingPoint();
+      curRef.current = next;
       setSpread(next);
       onProgress(next, total);
       setCurl(null);
-      // v0.3.10: dọn cả 2 mặt lá đã đóng băng — không còn dải mỏng/mảnh
-      // trang nào sót lại trên spread đã yên.
       leafFacesRef.current = null;
-      // KHÔNG reset scroll ở đây: người đang zoom to + rê trang thì lật
-      // xong phải giữ nguyên vị trí rê; scroll cũ chỉ cần reset khi
-      // vào/ra full màn (xem effect ở dưới).
-      // v0.3.5: kéo lật có thể để trình duyệt bôi đen trang ảnh (trang
-      // bị nhuộm xanh, video Thiện gửi) — xóa bôi đen sau mỗi lần lật.
+      flushDeferredUpdates();
       try {
         window.getSelection()?.removeAllRanges();
       } catch {
         /* bỏ qua */
       }
     },
-    [cancelPendingPoint, onProgress],
+    [cancelPendingPoint, onProgress, total, flushDeferredUpdates],
   );
 
-  /** Hủy cú lật đang chạy: đổi bố cục giữa chừng thì lá rách vì cell/
-   *  gáy đã cũ (bản web cũng hủy lật khi đổi fit/dual/direction).
-   *  v0.3.9: không còn dùng số thế hệ (flipSeqRef) — mọi đường lật đã
-   *  mount đồng bộ, không còn khoảng chờ async cần vô hiệu hóa. */
+  /** Hủy cú lật đang chạy khi đổi bố cục hoặc nhảy trang. */
   const cancelFlip = useCallback(() => {
     busyRef.current = false;
+    animTargetRef.current = null;
     stopTween();
     cancelPendingPoint();
     dragRef.current = null;
     pendingDragRef.current = null;
     setCurl(null);
-    // v0.3.10: dọn cả 2 mặt lá đã đóng băng (như finishFlip).
     leafFacesRef.current = null;
-  }, [stopTween, cancelPendingPoint, setCurl]);
+    flushDeferredUpdates();
+  }, [stopTween, cancelPendingPoint, setCurl, flushDeferredUpdates]);
 
-  /** Cell + điểm nắm/đáp của lá cho một cú lật (theo mô hình spread).
-   *  `spineLeft` của leaf = gáy nằm ở mép trái của cell (trang phải
-   *  của spread); false = gáy ở mép phải (trang trái).
-   *  v0.3.8: cell theo spread HIỆN TẠI (curSides) — nền đang lật có
-   *  thể là spread đích, cell không được đổi giữa chừng. */
+  /** Tính lá hiển thị + nền thực tế cho 1 cú lật từ `fromSpread` (bao gồm cả
+   *  chuyển tiếp mượt qua gáy giữa ở bìa lẻ Manga RTL `0 ↔ 1` để bìa không
+   *  lật văng ra ngoài mép phải màn hình). */
+  const resolveVisualFlip = useCallback(
+    (fromSpread: number, dir: 1 | -1) => {
+      const raw = leafForFlip(fromSpread, dir, twoPage, rtl, total);
+      if (!raw) return null;
+      let leaf: LeafFlip = raw;
+      let base = flipBaseSides(raw, fromSpread, twoPage, rtl, total);
+
+      if (twoPage && rtl && fromSpread === 0 && dir === 1) {
+        const nextSides = spreadSides(raw.next, true, true, total);
+        leaf = {
+          front: 0,
+          back: nextSides.left ?? -1,
+          spineLeft: true,
+          next: raw.next,
+        };
+        base = { left: null, right: nextSides.right };
+      } else if (twoPage && rtl && raw.next === 0 && dir === -1) {
+        const fromSides = spreadSides(fromSpread, true, true, total);
+        if (fromSides.left !== null) {
+          leaf = {
+            front: fromSides.left,
+            back: 0,
+            spineLeft: false,
+            next: 0,
+          };
+          base = { left: null, right: fromSides.right };
+        }
+      }
+      return { leaf, base };
+    },
+    [twoPage, rtl, total],
+  );
+
   const flipGeom = useCallback(
-    (leaf: LeafFlip, grabY?: number) => {
-      const frontIsLeft = curSides.left === leaf.front;
+    (leaf: LeafFlip, fromSpread: number, grabY?: number) => {
+      const sides = spreadSides(fromSpread, twoPage, rtl, total);
+      const frontIsLeft = sides.left === leaf.front;
       const cellX = !twoPage ? 0 : frontIsLeft ? 0 : leftSlotW;
       const cellW = !twoPage
         ? leftSlotW
@@ -1103,78 +1173,41 @@ export default function Reader({
         cellW,
         leaf.spineLeft,
         baseH,
-        // v0.3.12: lật phím/chạm/nút thì nắm GIỮA mép ngoài (grabY =
-        // baseH/2) để trục uốn quét dọc song song gáy; kéo tay thì
-        // không dùng điểm nắm này (beginDragFlip lấy đúng chỗ tay bấm)
-        // nên mặc định vẫn là góc dưới (baseH) như trước.
         grabY ?? baseH,
       );
       return { cellX, cellW, grab, mirror };
     },
-    [curSides.left, twoPage, leftSlotW, rightSlotW, baseH],
+    [twoPage, rtl, total, leftSlotW, rightSlotW, baseH],
   );
 
-  /** Lật có hiệu ứng (phím/nút/chạm/mép): lá cong quét theo cung
-   *  ~900ms, easing hình chữ S (easeInOutCubic — v0.3.10).
-   *
-   *  v0.3.9 — LẬT PHẢN HỒI NGAY (mô hình trình xem video, thay cho
-   *  "chờ decode xong mới lật" của v0.3.8):
-   *  - Lá mount + tween chạy NGAY LẬP TỨC, không await gì trước đó.
-   *    Trước đây startFlip await ensure (4 trang qua invoke) +
-   *    decodeImages (4 lần giải mã base64 vài MB) rồi mới mount lá —
-   *    mỗi lần bấm phím/chạm đều đứng hình ~0.2–1s rồi trang nhảy
-   *    tức thì (lá lại tàng hình vì point=grab), cảm giác "đơ lắm".
-   *  - ensure + decodeImages chạy NỀN (fire-and-forget): effect nạp
-   *    trước thường đã có sẵn trang đích trong cache; nếu chưa có, mặt
-   *    sau của lá hiện placeholder "Đang tải trang…" rồi tự đổi thành
-   *    trang thật khi nạp xong (ensure tăng cacheVersion -> render lại),
-   *    không bao giờ hiện sai trang, không bao giờ đứng hình.
-   *  - Nhãn chỉ đổi ở finishFlip (cuối tween) như cũ — không lệch
-   *    nhãn/ảnh.
-   *  Không chờ tween: khóa busyRef giữ tới khi finishFlip dọn.
-   *
-   *  v0.3.10 — MƯỢT + ĐÚNG VẬT LÝ GIẤY (video Thiện gửi 28/11: lá đã
-   *  hiện nhưng "nhảy khung hình", nếp gấp chéo như bị xoắn):
-   *  - Easing chữ S thay cho easeOutQuart: easeOutQuart có vận tốc lớn
-   *    nhất ngay lúc bắt đầu (34% đường trong 100ms đầu) rồi bò chậm
-   *    dần — trên video là cú "bật" rồi đứng hình; giấy thật thì nhấc
-   *    chậm, quét nhanh giữa, đáp nhẹ (xem lib/curl.ts easeInOutCubic).
-   *  - Cung lật dẹt hơn (curlArcControl y=0.8h thay cho 0.22h của bản
-   *    web): nếp gấp chỉ nghiêng tối đa ~15° thay cho ~47°, quét ngang
-   *    trang như lật giấy thật (đo bằng Node, xem test v0310).
-   *  - 2 mặt lá ĐÓNG BĂNG lúc mount (leafFacesRef): mặt sau không bật
-   *    từ placeholder thành ảnh thật giữa chừng nữa; trang đích chưa
-   *    sẵn thì giữ placeholder suốt cú lật. Lookahead (effect trên)
-   *    nạp + giải mã trước spread kề trong lúc đang đọc nên trường
-   *    hợp này hiếm, và việc nặng không còn chạy trong lúc tween.
-   *
-   *  v0.3.12 — QUÉT DỌC + KHÔNG NỀN ĐEN (video Thiện gửi 28/11:
-   *  dải cong vẫn quét chéo từ góc dưới, và slot trang đích đen
-   *  ~200ms lúc lật bắt đầu):
-   *  - Điểm nắm lật phím/chạm/nút chuyển về GIỮA mép ngoài
-   *    (flipGeom(leaf, baseH/2)) và cung chỉ nhấc nhẹ 0.05·cellW
-   *    (curlArcControl(..., 0.05 * cellW)): trục uốn (vuông góc hướng
-   *    kéo) nghiêng tối đa ~6° so với phương thẳng đứng suốt cú lật
-   *    (đo bằng Node, xem test v0312) — trang quét dọc song song gáy
-   *    như lật giấy thật, không còn bóc chéo từ góc. Độ cong 3D vẫn
-   *    do trụ cuộn (R) tạo ra nên trang không thành tấm trượt phẳng.
-   *  - Trang đích được GIỮ SỐNG sau khi lookahead decode
-   *    (warmImagesRef — xem decodeImages): <img> của slot nền mount
-   *    sau vẽ ngay từ bitmap có sẵn, không fetch/decode lại. Và
-   *    `.page-img` không còn nền đen #111 nữa (xem styles.css) — dù
-   *    ảnh có chậm thì slot cũng hiện trang trắng, không bao giờ đen.
-   *    Lật vẫn phản hồi ngay, không await decode lúc bấm (không quay
-   *    lại kiểu đứng hình của v0.3.8). */
+  const renderFaceRef = useRef<
+    (p: ReaderPage | undefined, mirrored: boolean, pageIndex: number, forLeaf?: boolean) => ReactNode
+  >(() => null);
+
   const startFlip = useCallback(
     (dir: 1 | -1) => {
-      if (busyRef.current) return;
-      // Lá nào lật, hiện trang nào — tính 1 lần từ mô hình spread
-      // (đúng cho cả 1/2 trang × LTR/RTL; xem src/lib/spread.ts).
-      const leaf = leafForFlip(cur, dir, twoPage, rtl, total);
-      if (!leaf) return;
-      // Lật tay thì dừng TTS (trừ lúc TTS tự lật sang trang sau).
+      // Nếu đang kéo tay thì giữ nguyên tay người đọc; còn nếu đang chạy
+      // tween tự động mà người đọc bấm phím/nút liên tiếp thì chốt ngay
+      // cú đang bay và nối mượt sang trang kế tiếp (không nuốt phím).
+      let baseSpread = curRef.current;
+      if (busyRef.current) {
+        if (dragRef.current || animTargetRef.current === null) return;
+        const committed = animTargetRef.current;
+        stopTween();
+        cancelPendingPoint();
+        animTargetRef.current = null;
+        busyRef.current = false;
+        baseSpread = committed;
+        curRef.current = committed;
+        setSpread(committed);
+        onProgress(committed, total);
+      }
+
+      const resolved = resolveVisualFlip(baseSpread, dir);
+      if (!resolved) return;
+      const { leaf, base } = resolved;
+
       if (!ttsAutoRef.current) stopTtsRef.current();
-      // Zoom vượt vừa trang thì không lật cong nữa, nhảy thẳng trang.
       if (
         !flipOn ||
         zoomedBeyondFit ||
@@ -1183,13 +1216,11 @@ export default function Reader({
         finishFlip(leaf.next);
         return;
       }
-      // Nền của đúng cú lật này (bên lật = trang đích, bên còn lại
-      // = trang hiện tại) + mặt trước/sau của lá — nạp + giải mã NỀN,
-      // không chặn lá (xem ghi chú ở trên).
-      const base = flipBaseSides(leaf, cur, twoPage, rtl, total);
+
       const flipPages = [leaf.front, leaf.back, base.left, base.right].filter(
-        (p): p is number => p !== null,
+        (p): p is number => p !== null && p >= 0,
       );
+      const backNeeded = leaf.back >= 0 && !cacheRef.current.has(leaf.back);
       void (async () => {
         try {
           await ensure(flipPages);
@@ -1197,37 +1228,59 @@ export default function Reader({
             flipPages,
             flipPages.map((p) => cacheRef.current.get(p)),
           );
+          // Nếu lúc vừa bấm mặt sau chưa kịp nạp mà nay nạp xong TRƯỚC khi
+          // mặt sau lộ ra (< 28% quãng lật), nâng cấp mặt sau êm ái trong tối.
+          if (
+            backNeeded &&
+            curlRef.current?.back === leaf.back &&
+            leafFacesRef.current &&
+            (leafRef.current?.getProgress() ?? 1) < 0.28 &&
+            cacheRef.current.has(leaf.back)
+          ) {
+            leafFacesRef.current = {
+              ...leafFacesRef.current,
+              back: renderFaceRef.current(
+                cacheRef.current.get(leaf.back),
+                false,
+                leaf.back,
+                true,
+              ),
+            };
+            setLeafFaceTick((v) => v + 1);
+          }
         } catch {
-          // Nạp nền lỗi thì kệ — mặt lá hiện placeholder, effect thử
-          // lại sẽ điền trang khi nạp được.
+          // Bỏ qua — effect thử lại sẽ điền trang khi nạp được.
         }
       })();
+
       busyRef.current = true;
-      // v0.3.12: nắm GIỮA mép ngoài (baseH/2), cung chỉ nhấc nhẹ
-      // 0.05·cellW — trục uốn quét dọc song song gáy (xem ghi chú ở
-      // trên và test v0312). Kéo tay không dùng đường này.
-      const g = flipGeom(leaf, baseH / 2);
+      animTargetRef.current = leaf.next;
+      const g = flipGeom(leaf, baseSpread, baseH / 2);
       const p0 = g.grab;
       const p1 = g.mirror;
-      const ctrl = curlArcControl(p0, p1, baseH, 0.05 * g.cellW);
+      const ctrl = curlArcControl(p0, p1, baseH, 0.045 * g.cellW);
       const path = (k: number) => quadBezier(p0, ctrl, p1, k);
-      // v0.3.10: ĐÓNG BĂNG 2 mặt lá lúc mount — renderFace đọc cache
-      // ngay lúc này, JSX dùng đúng 2 node này suốt cú lật (không tạo
-      // lại mỗi lần re-render) nên mặt sau không bật từ placeholder
-      // thành ảnh thật giữa chừng. Trang đích chưa sẵn thì mặt sau giữ
-      // placeholder suốt cú lật; lookahead làm trường hợp này hiếm.
+
       leafFacesRef.current = {
-        front: renderFace(cacheRef.current.get(leaf.front), false, leaf.front),
-        back: renderFace(cacheRef.current.get(leaf.back), false, leaf.back),
+        front: renderFaceRef.current(
+          cacheRef.current.get(leaf.front),
+          false,
+          leaf.front,
+          true,
+        ),
+        back:
+          leaf.back < 0 ? (
+            <div className="page-face" style={{ background: "#262019" }} />
+          ) : (
+            renderFaceRef.current(
+              cacheRef.current.get(leaf.back),
+              false,
+              leaf.back,
+              true,
+            )
+          ),
       };
-      // Mount lá hơi chếch vào trong cú lật để 2 mặt đều là trang thật
-      // đã vẽ xong, rồi để 2 khung hình trôi qua mới cho lá chạy
-      // (tweenPoint preFrames): mount và chuyển động giành nhau cùng
-      // khung hình sẽ làm lật giật ngay lúc bắt đầu. Điểm mount PHẢI
-      // là path(FLIP_MOUNT_K) — mount ở đúng điểm nắm (point=grab) làm
-      // foldGeometry trả null, lá tàng hình (v0.3.7–v0.3.8); và với
-      // easing chữ S thì path(ease(0.03)) gần như trùng điểm nắm nên
-      // không dùng được (xem lib/curl.ts FLIP_MOUNT_K/T).
+
       setCurl({
         front: leaf.front,
         back: leaf.back,
@@ -1249,23 +1302,24 @@ export default function Reader({
           cancelTweenRef.current = null;
           finishFlip(leaf.next);
         },
-        2,
+        0,
         FLIP_MOUNT_T,
       );
     },
     [
-      cur,
-      twoPage,
-      rtl,
       total,
       flipOn,
       zoomedBeyondFit,
+      resolveVisualFlip,
       ensure,
       decodeImages,
       flipGeom,
       baseH,
       applyPoint,
       finishFlip,
+      stopTween,
+      cancelPendingPoint,
+      onProgress,
     ],
   );
 
@@ -1493,46 +1547,42 @@ export default function Reader({
       try { el.setPointerCapture(e.pointerId); } catch { /* bỏ qua */ }
       return;
     }
-    // v0.3.8: lấy trang của spread HIỆN TẠI (curLeft/curRight), không lấy
-    // nền đang lật — nền có thể hiện trang đích.
     const slotPage = slot === "left" ? curLeft : curRight;
     const isImage = slotPage ? slotPage.isImage : false;
-    const leaf = leafForFlip(cur, dir, twoPage, rtl, total);
-    if (!leaf) return;
+    // Ở bìa lẻ Manga RTL (cur === 0, bên trái trống, chỉ có bìa bên phải),
+    // bấm/kéo vào bìa phải sẽ mở sách tiến vào trang 1 thay vì lùi vô hiệu.
+    const effDir: 1 | -1 =
+      twoPage && rtl && cur === 0 && slot === "right" ? 1 : dir;
+    const resolved = resolveVisualFlip(cur, effDir);
+    if (!resolved) return;
     pendingDragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      dir,
+      dir: effDir,
       isImage,
     };
     latestClientRef.current = { x: e.clientX, y: e.clientY };
-    // Chỉ capture con trỏ với mặt ảnh (kéo lật). Mặt chữ không capture
-    // để bôi đen chữ vẫn chọn được bình thường.
     if (isImage) {
       try { el.setPointerCapture(e.pointerId); } catch { /* bỏ qua */ }
     }
   };
 
-  /** Bắt đầu cú kéo lật sau khi tay đã di chuyển >9px: mount lá NGAY
-   *  với điểm tay hiện tại, nạp + giải mã trang đích NỀN (v0.3.9 —
-   *  trước đây chờ decode xong mới mount nên kéo >9px mà lá không
-   *  theo tay, cảm giác đơ). Thả tay giữa chừng thì settleDrag xử lý. */
   const beginDragFlip = useCallback((pending: PendingDrag) => {
     if (busyRef.current || dragMountingRef.current) return;
     if (!pendingDragRef.current || pendingDragRef.current.pointerId !== pending.pointerId) {
-      return; // thả tay rồi — không mount nữa
+      return;
     }
     busyRef.current = true;
     dragMountingRef.current = true;
     try {
-      const leaf = leafForFlip(cur, pending.dir, twoPage, rtl, total);
-      if (!leaf) return;
-      const base = flipBaseSides(leaf, cur, twoPage, rtl, total);
+      const resolved = resolveVisualFlip(cur, pending.dir);
+      if (!resolved) return;
+      const { leaf, base } = resolved;
       const flipPages = [leaf.front, leaf.back, base.left, base.right].filter(
-        (p): p is number => p !== null,
+        (p): p is number => p !== null && p >= 0,
       );
-      // Nạp + giải mã nền, không chặn lá (như startFlip).
+      const backNeeded = leaf.back >= 0 && !cacheRef.current.has(leaf.back);
       void (async () => {
         try {
           await ensure(flipPages);
@@ -1540,14 +1590,30 @@ export default function Reader({
             flipPages,
             flipPages.map((p) => cacheRef.current.get(p)),
           );
+          if (
+            backNeeded &&
+            curlRef.current?.back === leaf.back &&
+            leafFacesRef.current &&
+            (leafRef.current?.getProgress() ?? 1) < 0.28 &&
+            cacheRef.current.has(leaf.back)
+          ) {
+            leafFacesRef.current = {
+              ...leafFacesRef.current,
+              back: renderFaceRef.current(
+                cacheRef.current.get(leaf.back),
+                false,
+                leaf.back,
+                true,
+              ),
+            };
+            setLeafFaceTick((v) => v + 1);
+          }
         } catch {
-          // Kệ — mặt lá hiện placeholder, thử lại sau.
+          // Bỏ qua.
         }
       })();
-      // Điểm nắm = đúng chỗ tay bấm, kẹp trong cell đang lật (bản web
-      // cũng kẹp tay nắm cách gáy một đoạn ngắn để nếp gấp không bị lật
-      // ngược khi tay bấm sát gáy).
-      const g = flipGeom(leaf);
+
+      const g = flipGeom(leaf, cur);
       const pt0 = toSpreadPoint(pending.startX, pending.startY) ?? g.grab;
       const cellX = g.cellX;
       const cellW = g.cellW;
@@ -1558,28 +1624,30 @@ export default function Reader({
           : Math.min(Math.max(pt0.x, cellX), cellX + cellW * 0.88),
         y: Math.min(Math.max(pt0.y, 2), baseH - 2),
       };
-      // Điểm đáp = điểm nắm phản chiếu qua gáy (cùng y — kéo theo chiều
-      // ngang; điểm nắm y lệch cũng được, nếp gấp tự theo tay).
       const to: Pt = { x: 2 * spineX - grab.x, y: grab.y };
-      // v0.3.6: xóa bôi đen cũ ngay khi bắt đầu kéo — bôi đen cũ còn sót
-      // sẽ nhuộm trang xanh (lỗi Thiện báo ở v0.3.5 vẫn còn y như v0.3.4).
       try { window.getSelection()?.removeAllRanges(); } catch { /* bỏ qua */ }
       const ptNow =
         toSpreadPoint(latestClientRef.current.x, latestClientRef.current.y) ?? grab;
-      // v0.3.12: kẹp góc kéo ≤40° khỏi phương ngang (xem
-      // clampPullAngle) — trục uốn không nghiêng chéo quá mức khi tay
-      // kéo góc lên xiên; kéo ngang bình thường thì không đổi gì.
       const point = clampPullAngle(grab, clampDragPoint(grab, to, ptNow.x, ptNow.y, baseH));
-      // v0.3.10: đóng băng 2 mặt lá lúc mount (như startFlip) — kéo
-      // giữa chừng mà mặt sau bật từ placeholder thành ảnh thật cũng
-      // là 1 cú giật khung hình.
       leafFacesRef.current = {
-        front: renderFace(cacheRef.current.get(leaf.front), false, leaf.front),
-        back: renderFace(cacheRef.current.get(leaf.back), false, leaf.back),
+        front: renderFaceRef.current(
+          cacheRef.current.get(leaf.front),
+          false,
+          leaf.front,
+          true,
+        ),
+        back:
+          leaf.back < 0 ? (
+            <div className="page-face" style={{ background: "#262019" }} />
+          ) : (
+            renderFaceRef.current(
+              cacheRef.current.get(leaf.back),
+              false,
+              leaf.back,
+              true,
+            )
+          ),
       };
-      // point = điểm tay HIỆN TẠI (đã kẹp theo cung lật) — lá mount
-      // với điểm này nên foldGeometry có nghiệm, lá hiện ngay theo tay
-      // (trước đây mount ở grab nên lá tàng hình).
       setCurl({
         front: leaf.front,
         back: leaf.back,
@@ -1607,29 +1675,18 @@ export default function Reader({
       pushPoint(point);
     } finally {
       dragMountingRef.current = false;
-      // Mount bị hủy giữa chừng (thả tay / đổi bố cục) thì mở khóa;
-      // mount xong thì busyRef giữ tới khi finishFlip/spring-back dọn.
       if (!dragRef.current) busyRef.current = false;
     }
-  }, [cur, twoPage, rtl, total, ensure, decodeImages, flipGeom, toSpreadPoint, baseH, pushPoint]);
+  }, [cur, resolveVisualFlip, ensure, decodeImages, flipGeom, toSpreadPoint, baseH, pushPoint, setCurl]);
 
-  /** Chạy nốt cú kéo đang diễn ra: commit=true thì lật hẳn, false thì
-   *  lá nảy về trang cũ. Dùng chung cho thả tay và pointer bị hủy.
-   *
-   *  v0.3.9: tween chạy NGAY khi thả tay — không chờ decode nữa
-   *  (trước đây chờ ensure+decode 2 trang đích rồi mới chạy nốt nên
-   *  thả tay xong vẫn đứng hình một nhịp rồi mới lật). Trang đích nạp
-   *  + giải mã nền; mặt sau lá hiện placeholder nếu chưa xong, tự
-   *  đổi thành trang thật khi nạp xong. */
   const settleDrag = useCallback((d: DragState, commit: boolean) => {
     cancelPendingPoint();
     const point = d.lastPoint;
-    leafRef.current?.update(point); // vẽ đúng tư thế cuối đang cầm
+    leafRef.current?.update(point);
     const target = commit ? d.to : d.from;
     const ms = dragSettleMs(d.from, d.to, point);
     if (commit) {
-      // Nạp nền trang đích để mặt sau kịp nét khi lá đáp — không chặn
-      // tween (xem ghi chú ở trên).
+      animTargetRef.current = d.next;
       const dest = spreadSides(d.next, twoPage, rtl, total);
       const destPages = [dest.left, dest.right].filter(
         (p): p is number => p !== null,
@@ -1642,7 +1699,7 @@ export default function Reader({
             destPages.map((p) => cacheRef.current.get(p)),
           );
         } catch {
-          // Kệ — effect thử lại sẽ điền trang khi nạp được.
+          // Bỏ qua.
         }
       })();
     }
@@ -1655,15 +1712,17 @@ export default function Reader({
         cancelTweenRef.current = null;
         if (commit) finishFlip(d.next);
         else {
-          // Nảy về: dọn lá, mở khóa, ở nguyên trang cũ.
           busyRef.current = false;
+          animTargetRef.current = null;
           cancelPendingPoint();
           setCurl(null);
+          leafFacesRef.current = null;
+          flushDeferredUpdates();
           try { window.getSelection()?.removeAllRanges(); } catch { /* bỏ qua */ }
         }
       },
     );
-  }, [twoPage, rtl, total, ensure, decodeImages, applyPoint, finishFlip, cancelPendingPoint]);
+  }, [twoPage, rtl, total, ensure, decodeImages, applyPoint, finishFlip, cancelPendingPoint, setCurl, flushDeferredUpdates]);
   const onPointerMove = (e: React.PointerEvent) => {
     const pan = panRef.current;
     if (pan) {
@@ -1799,7 +1858,12 @@ export default function Reader({
   // v0.3.9: ảnh protocol (mio-page://) lỗi thì thử 1 lần fallback
   // base64 qua ReaderPage.fallback (vd file đã đổi/xóa sau khi mở) —
   // trang vẫn hiện, chỉ chậm hơn. Không thử lại vô hạn.
-  const renderFace = (p: ReaderPage | undefined, mirrored: boolean, pageIndex: number) => {
+  const renderFace = (
+    p: ReaderPage | undefined,
+    mirrored: boolean,
+    pageIndex: number,
+    forLeaf = false,
+  ) => {
     if (!p) {
       return <div key={pageIndex} className="page-face page-loading">Đang tải trang…</div>;
     }
@@ -1812,11 +1876,17 @@ export default function Reader({
           void p
             .fallback?.()
             .then((dataUrl) => {
-              if (dataUrl) img.src = dataUrl;
+              if (dataUrl) {
+                cacheRef.current.set(pageIndex, {
+                  ...p,
+                  content: dataUrl,
+                  fallback: undefined,
+                });
+                img.src = dataUrl;
+              }
             })
             .catch(() => {
-              // Fallback cũng lỗi thì để nguyên — slot hiện nền đen của
-              // .page-img, effect thử lại sẽ nạp lại trang sau 1.5s.
+              // Fallback cũng lỗi thì effect thử lại sẽ nạp lại trang sau 1.5s.
             });
         }
       : undefined;
@@ -1828,6 +1898,7 @@ export default function Reader({
             className="page-img"
             src={p.content}
             alt={p.label}
+            decoding="sync"
             draggable={false}
             onLoad={(e) => noteAspect(pageIndex, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)}
             onError={onImgError}
@@ -1836,8 +1907,8 @@ export default function Reader({
         ) : (
           <>
             <div
-              className="epub-page"
-              data-page={pageIndex}
+              className={`epub-page${forLeaf ? " leaf-copy" : ""}`}
+              data-page={forLeaf ? undefined : pageIndex}
               dangerouslySetInnerHTML={{ __html: p.content }}
             />
             <div className="page-num">Trang {pageIndex + 1}</div>
@@ -1846,6 +1917,7 @@ export default function Reader({
       </div>
     );
   };
+  renderFaceRef.current = renderFace;
 
   // Đánh dấu ở 1 trong 2 trang của spread đang mở thì hiện ★.
   const bookmarkedHere = bookmarks.some(
@@ -2118,17 +2190,39 @@ export default function Reader({
                   grab={curl.grab}
                   point={curl.point}
                   mirror={curl.mirror}
-                  frontBg={pageTheme === "paper" ? "#f1e5c8" : pageTheme === "night" ? "#1c1a17" : "#fdfcf8"}
-                  backBg={pageTheme === "paper" ? "#f1e5c8" : pageTheme === "night" ? "#1c1a17" : "#fdfcf8"}
-                  dark={isComic}
-                  // v0.3.10: dùng 2 mặt đã ĐÓNG BĂNG lúc mount
-                  // (leafFacesRef) — re-render giữa chừng (ensure xong
-                  // tăng cacheVersion) không tạo lại mặt lá, mặt sau
-                  // không bật từ placeholder thành ảnh thật giữa chừng.
-                  // Fallback renderFace chỉ phòng đường mount nào quên
-                  // đóng băng.
-                  front={leafFacesRef.current?.front ?? renderFace(cacheRef.current.get(curl.front), false, curl.front)}
-                  back={leafFacesRef.current?.back ?? renderFace(cacheRef.current.get(curl.back), false, curl.back)}
+                  frontBg={
+                    useAspectSlots
+                      ? "#ffffff"
+                      : pageTheme === "paper"
+                        ? "#f1e5c8"
+                        : pageTheme === "night"
+                          ? "#1c1a17"
+                          : "#fdfcf8"
+                  }
+                  backBg={
+                    curl.back < 0
+                      ? "#262019"
+                      : useAspectSlots
+                        ? "#ffffff"
+                        : pageTheme === "paper"
+                          ? "#f1e5c8"
+                          : pageTheme === "night"
+                            ? "#1c1a17"
+                            : "#fdfcf8"
+                  }
+                  dark={isComic || pageTheme === "night"}
+                  front={
+                    leafFacesRef.current?.front ??
+                    renderFace(cacheRef.current.get(curl.front), false, curl.front, true)
+                  }
+                  back={
+                    leafFacesRef.current?.back ??
+                    (curl.back < 0 ? (
+                      <div className="page-face" style={{ background: "#262019" }} />
+                    ) : (
+                      renderFace(cacheRef.current.get(curl.back), false, curl.back, true)
+                    ))
+                  }
                 />
               )}
             </div>

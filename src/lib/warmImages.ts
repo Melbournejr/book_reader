@@ -27,7 +27,7 @@
 export class WarmImageCache {
   private map = new Map<string, HTMLImageElement>();
 
-  constructor(private readonly max = 8) {}
+  constructor(private readonly max = 24) {}
 
   /** Giữ sống ảnh đã decode xong cho `url` (đưa về cuối = mới nhất). */
   add(url: string, img: HTMLImageElement): void {

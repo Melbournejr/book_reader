@@ -244,9 +244,10 @@ export const easeOutQuint = (t: number) => 1 - Math.pow(1 - t, 5);
  */
 export const easeInOutCubic = (t: number) =>
   t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-/** Lá mount ở 5% đường lật — đủ xa điểm nắm để hình học gấp hợp lệ
- *  (len ~40px trên trang truyện), đủ nhỏ để vẫn đọc là "vừa nhấc góc". */
-export const FLIP_MOUNT_K = 0.05;
+/** Lá mount ở 0.6% đường lật (~3.5–5px từ mép): đủ > 2px để hình học
+ *  gấp/cuộn hợp lệ, nhưng sát mép nghỉ nên khung đầu không bị "nhảy cóc"
+ *  22% trang như mức 0.05 cũ, và giữ trọn pha nhấc góc êm từ vận tốc ~0. */
+export const FLIP_MOUNT_K = 0.006;
 /** Thời điểm ứng với FLIP_MOUNT_K trên easeInOutCubic (nửa đầu:
  *  ease(t) = 4t³ nên t = ∛(k/4)). */
 export const FLIP_MOUNT_T = Math.cbrt(FLIP_MOUNT_K / 4);
@@ -289,7 +290,9 @@ export function tweenPoint(
   let raf = 0;
   let cancelled = false;
   let warm = Math.max(0, preFrames);
-  let t0 = 0;
+  let lastNow = 0;
+  let elapsed = 0;
+  const effDur = Math.max(1, durMs);
   const step = (now: number) => {
     if (cancelled) return;
     if (warm > 0) {
@@ -297,11 +300,15 @@ export function tweenPoint(
       raf = requestAnimationFrame(step);
       return;
     }
-    if (t0 === 0) t0 = now;
-    // `startAt` lets a caller mount the leaf already eased that far
-    // along the path (so its faces paint) and have the tween continue
-    // from exactly that pose instead of snapping back to the start.
-    const raw = Math.min(1, startAt + (now - t0) / Math.max(1, durMs));
+    if (lastNow === 0) {
+      lastNow = now;
+    } else {
+      // Kẹp bước thời gian tối đa 48ms mỗi khung để nếu hệ điều hành
+      // khựng nhẹ 1 nhịp thì trang cuộn vẫn lướt mượt, không nhảy cóc.
+      elapsed += Math.min(48, Math.max(0, now - lastNow));
+      lastNow = now;
+    }
+    const raw = Math.min(1, startAt + elapsed / effDur);
     onFrame(path(ease(raw)));
     if (raw < 1) {
       raf = requestAnimationFrame(step);
@@ -316,11 +323,9 @@ export function tweenPoint(
   };
 }
 
-/** Thời gian lật có hiệu ứng (phím/nút/chạm): góc giấy quét theo cung
- *  ~900ms, ease-out quart — giống bản web (nhanh lúc rời chồng giấy,
- *  chậm dần khi chạm xuống). Thả tay sau khi kéo thì nhanh hơn nhiều,
- *  theo quãng còn lại (170–560ms, xem dưới). */
-export const FLIP_MS = 900;
+/** Thời gian chuẩn cho 1 cú lật giấy có hiệu ứng (phím/nút/chạm): ~680ms
+ *  cho cảm giác giấy thật thanh thoát, dứt khoát và không lê đuôi. */
+export const FLIP_MS = 680;
 
 export const clampNum = (v: number, lo: number, hi: number) =>
   Math.min(hi, Math.max(lo, v));

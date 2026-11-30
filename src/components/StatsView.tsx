@@ -77,7 +77,11 @@ export default function StatsView({ summary, perBook, history, onResume }: Props
 
   const progressById = useMemo(() => {
     const m = new Map<string, number>();
-    for (const h of history) m.set(h.id, h.percent);
+    for (const h of history) {
+      const raw = Number.isFinite(h.percent) ? h.percent : 0;
+      const pct = raw > 1.0001 ? raw : raw * 100;
+      m.set(h.id, Math.min(100, Math.max(0, pct)));
+    }
     return m;
   }, [history]);
 

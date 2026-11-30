@@ -13,11 +13,59 @@ pub struct Chapter {
     pub href: String,
 }
 
+pub fn read_entry(path: &str, name: &str) -> Result<Vec<u8>, String> {
+    read_zip_entry(path, name)
+}
+
+fn decode_href(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 fn read_zip_entry(path: &str, name: &str) -> Result<Vec<u8>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
-    let mut entry = zip.by_name(name).map_err(|e| e.to_string())?;
+    let norm = normalize_zip_path(name);
+    let decoded = normalize_zip_path(&decode_href(name));
     let mut buf = Vec::new();
+    if let Ok(mut entry) = zip.by_name(&norm) {
+        entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        return Ok(buf);
+    }
+    if decoded != norm {
+        if let Ok(mut entry) = zip.by_name(&decoded) {
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            return Ok(buf);
+        }
+    }
+    let mut entry = zip.by_name(name).map_err(|e| e.to_string())?;
     entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     Ok(buf)
 }

@@ -1,0 +1,804 @@
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import {
+  clampDragPoint,
+  clampPullAngle,
+  dragFrac,
+  dragSettleMs,
+  easeInOutCubic,
+  easeOutCubic,
+  ensureFoldPoint,
+  FLIP_MOUNT_K,
+  FLIP_MOUNT_T,
+  FLIP_MS,
+  foldGeometry,
+  lerpPt,
+  quadBezier,
+  tweenPoint,
+  type Pt,
+} from "../src/lib/curl";
+import {
+  applyStripMatrix,
+  CURL_MAX_WRAP,
+  CURL_STRIP_COUNT,
+  curlArcLength,
+  curlGeometry,
+  curlPlacePoint,
+  curlRadiusAt,
+} from "../src/lib/curlGeometry";
+import { CurlLeaf, CURL_LEAF_MAX_STRIPS } from "../src/components/CurlLeaf";
+import {
+  computeSpreadLayout,
+  curlAnchors,
+  curlArcControl,
+  flipAxisTiltDeg,
+  spreadVisualRect,
+} from "../src/lib/layout";
+import {
+  backFaceFactor,
+  backFaceVisible,
+  flipBaseSides,
+  frontFaceFactor,
+  leafForFlip,
+  lookaheadPages,
+  nextSpreadStart,
+  resolveInitialRtl,
+  spreadSides,
+  spreadStartForPage,
+} from "../src/lib/spread";
+import { WarmImageCache } from "../src/lib/warmImages";
+import { PendingMap } from "../src/lib/pending";
+import { isPageUrl, pageUrl, parsePageUrl } from "../src/lib/pageUrl";
+import { b64ToBytes, bytesToB64, sniffImageMime } from "../src/lib/files";
+import {
+  mobiBodyHtml,
+  palmdocDecompress,
+  parseMobi,
+  parseMobiHeader,
+  resolveMobiImageRecord,
+  splitPages,
+  trimMobiRecordExtra,
+} from "../src/lib/mobi";
+import { openMobiLazy } from "../src/lib/mobiLazy";
+import { prepareEpubChapterHtml, resolveEpubHref } from "../src/lib/epub";
+import { clampCrop, cropImgStyle, detectMargins } from "../src/lib/crop";
+import { findAll, matchRects, searchTextPages, stripHtml } from "../src/lib/search";
+import { computeStreak, dayNumber, formatDuration, weekdayLabel, weekDeltaPct, weekTotals } from "../src/lib/stats";
+import { findLoose, splitSentences } from "../src/lib/tts";
+import { parseDictionaryJson, wiktionaryUrl } from "../src/lib/dictionary";
+import { guessExt, isBookLink, parseOpdsJson, sanitizeFilename } from "../src/lib/opds";
+
+let passed = 0;
+function check(_name: string, fn: () => void) {
+  fn();
+  passed++;
+}
+async function checkAsync(_name: string, fn: () => Promise<void>) {
+  await fn();
+  passed++;
+}
+
+/** Chiếu 1 điểm cục bộ (px, py) trên mặt trang (front hoặc back) của 1 lát
+ *  qua ma trận content 2D -> ma trận 3D của lát -> phép chiếu phối cảnh CSS
+ *  `perspective(P)` tại tâm sân khấu `(stageW/2, stageH/2, P)` ra tọa độ màn hình 2D. */
+function projectPagePixelToScreen(
+  px: number,
+  py: number,
+  contentMat2d: number[],
+  stripW: number,
+  stripH: number,
+  stripMat3d: number[],
+  stageW: number,
+  stageH: number,
+  perspective = 1600,
+): { x: number; y: number; z: number } {
+  const lx = contentMat2d[0]! * px + contentMat2d[2]! * py + contentMat2d[4]!;
+  const ly = contentMat2d[1]! * px + contentMat2d[3]! * py + contentMat2d[5]!;
+  const dx = lx - stripW / 2;
+  const dy = ly - stripH / 2;
+  const wx = stripW / 2 + stripMat3d[0]! * dx + stripMat3d[4]! * dy + stripMat3d[12]!;
+  const wy = stripH / 2 + stripMat3d[1]! * dx + stripMat3d[5]! * dy + stripMat3d[13]!;
+  const wz = stripMat3d[2]! * dx + stripMat3d[6]! * dy + stripMat3d[14]!;
+  const ox = stageW / 2;
+  const oy = stageH / 2;
+  const scale = perspective / Math.max(1, perspective - wz);
+  return {
+    x: ox + (wx - ox) * scale,
+    y: oy + (wy - oy) * scale,
+    z: wz,
+  };
+}
+
+function parseCssMatrix(s: string): number[] {
+  const m = /\(([^)]+)\)/.exec(s);
+  if (!m) throw new Error(`Invalid CSS matrix: ${s}`);
+  return m[1]!.split(",").map((v) => parseFloat(v.trim()));
+}
+
+function makePalmDocRecord(htmlChunk: string): Uint8Array {
+  const raw = new TextEncoder().encode(htmlChunk);
+  const out: number[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    const b = raw[i]!;
+    if (b === 0x20 && i + 1 < raw.length && raw[i + 1]! >= 0x40 && raw[i + 1]! <= 0x7f) {
+      out.push(raw[i + 1]! ^ 0x80);
+      i += 2;
+    } else if (b === 0x00 || (b >= 0x09 && b <= 0x7f)) {
+      out.push(b);
+      i++;
+    } else {
+      const run = Math.min(8, raw.length - i);
+      out.push(run);
+      for (let k = 0; k < run; k++) out.push(raw[i + k]!);
+      i += run;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+const FAKE_JPEG = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9,
+]);
+
+function createVirtualMobi(opts: {
+  textRecordCount: number;
+  targetFileSize: number;
+  useDivsOnly?: boolean;
+}) {
+  const { textRecordCount, targetFileSize, useDivsOnly = false } = opts;
+  const samplePara = useDivsOnly
+    ? `<div class="para">Đây là một đoạn văn dài trong sách điện tử MOBI dung lượng 412MB dùng thẻ div không có thẻ p đóng để kiểm tra tốc độ cắt trang và đọc lười mượt. <img recindex="1"/> Nội dung tiếp nối nhiều câu chữ tiếng Việt.</div>\n`
+    : `<p>Đây là một đoạn văn dài trong sách điện tử MOBI dung lượng 412MB để kiểm tra tốc độ giải nén PalmDOC LZ77 và chia trang lười. <img recindex="1"/> Nội dung tiếp nối nhiều câu chữ tiếng Việt.</p>\n`;
+
+  let chunkStr = "";
+  while (new TextEncoder().encode(chunkStr).length < 3800) chunkStr += samplePara;
+  while (new TextEncoder().encode(chunkStr).length > 3950) chunkStr = chunkStr.slice(0, -40);
+
+  const uncompressedRecBytes = new TextEncoder().encode(chunkStr).length;
+  const compRec = makePalmDocRecord(chunkStr);
+
+  const imgRecSize = 65536;
+  const textBytesCompressed = textRecordCount * compRec.length;
+  const remaining = Math.max(imgRecSize * 4, targetFileSize - textBytesCompressed - 1024 * 1024);
+  const imgRecordCount = Math.ceil(remaining / imgRecSize);
+  const nRec = 1 + textRecordCount + imgRecordCount;
+
+  const titleBytes = new TextEncoder().encode("Conde Koma Tập 1 (412MB)");
+  const headerLen = 232;
+  const exthRecLen = 8 + titleBytes.length;
+  const exthPad = (4 - ((12 + exthRecLen) % 4)) % 4;
+  const exthTotal = 12 + exthRecLen + exthPad;
+  const fullNameOff = 16 + headerLen + exthTotal;
+  const r0 = new Uint8Array(fullNameOff + titleBytes.length + 8);
+  const r0v = new DataView(r0.buffer);
+
+  r0v.setUint16(0, 2, false);
+  r0v.setUint16(2, 0, false);
+  r0v.setUint32(4, textRecordCount * uncompressedRecBytes, false);
+  r0v.setUint16(8, textRecordCount, false);
+  r0v.setUint16(10, 4096, false);
+  r0v.setUint16(12, 0, false);
+  r0v.setUint16(14, 0, false);
+
+  r0.set(new TextEncoder().encode("MOBI"), 16);
+  r0v.setUint32(20, headerLen, false);
+  r0v.setUint32(28, 65001, false);
+  r0v.setUint32(84, fullNameOff, false);
+  r0v.setUint32(88, titleBytes.length, false);
+  r0v.setUint32(108, 1 + textRecordCount, false);
+  r0v.setUint32(128, 0x40, false);
+
+  const exthStart = 16 + headerLen;
+  r0.set(new TextEncoder().encode("EXTH"), exthStart);
+  r0v.setUint32(exthStart + 4, exthTotal, false);
+  r0v.setUint32(exthStart + 8, 1, false);
+  r0v.setUint32(exthStart + 12, 503, false);
+  r0v.setUint32(exthStart + 16, exthRecLen, false);
+  r0.set(titleBytes, exthStart + 20);
+  r0.set(titleBytes, fullNameOff);
+
+  const pdbHeadLen = 78 + nRec * 8 + 2;
+  const pdbHead = new Uint8Array(pdbHeadLen);
+  const hv = new DataView(pdbHead.buffer);
+  pdbHead.set(new TextEncoder().encode("BOOKMOBI"), 60);
+  hv.setUint16(76, nRec, false);
+
+  let offset = pdbHeadLen;
+  hv.setUint32(78, offset, false);
+  offset += r0.length;
+  const textStartOffset = offset;
+  for (let i = 1; i <= textRecordCount; i++) {
+    hv.setUint32(78 + i * 8, offset, false);
+    offset += compRec.length;
+  }
+  const imgStartOffset = offset;
+  for (let i = 0; i < imgRecordCount; i++) {
+    hv.setUint32(78 + (1 + textRecordCount + i) * 8, offset, false);
+    offset += imgRecSize;
+  }
+  const totalSize = offset;
+  const imgBlock = new Uint8Array(imgRecSize);
+  imgBlock.set(FAKE_JPEG, 0);
+
+  const readRange = async (_path: string, reqOff: number, reqLen: number): Promise<string> => {
+    const end = Math.min(totalSize, reqOff + reqLen);
+    const len = Math.max(0, end - reqOff);
+    const out = new Uint8Array(len);
+    let pos = 0;
+    while (pos < len) {
+      const cur = reqOff + pos;
+      if (cur < pdbHeadLen) {
+        const take = Math.min(len - pos, pdbHeadLen - cur);
+        out.set(pdbHead.subarray(cur, cur + take), pos);
+        pos += take;
+      } else if (cur < textStartOffset) {
+        const rel = cur - pdbHeadLen;
+        const take = Math.min(len - pos, r0.length - rel);
+        out.set(r0.subarray(rel, rel + take), pos);
+        pos += take;
+      } else if (cur < imgStartOffset) {
+        const rel = (cur - textStartOffset) % compRec.length;
+        const take = Math.min(len - pos, compRec.length - rel, imgStartOffset - cur);
+        out.set(compRec.subarray(rel, rel + take), pos);
+        pos += take;
+      } else {
+        const rel = (cur - imgStartOffset) % imgRecSize;
+        const take = Math.min(len - pos, imgRecSize - rel, totalSize - cur);
+        out.set(imgBlock.subarray(rel, rel + take), pos);
+        pos += take;
+      }
+    }
+    return bytesToB64(out);
+  };
+
+  return { totalSize, nRec, readRange };
+}
+
+async function runAllTests() {
+  // =========================================================================
+  // 1. CYLINDER PAGE-CURL GEOMETRY & NON-MIRRORED BACK-FACE PROOF
+  // =========================================================================
+  check("curlRadiusAt holds R at start/mid and relaxes to 0 at landing", () => {
+    assert.equal(curlRadiusAt(48, 0), 48);
+    assert.equal(curlRadiusAt(48, 0.5), 48);
+    assert.equal(curlRadiusAt(48, 1), 0);
+    assert.ok(curlRadiusAt(48, 0.92) > 0 && curlRadiusAt(48, 0.92) < 48);
+    assert.equal(CURL_MAX_WRAP, Math.PI);
+    assert.equal(FLIP_MS, 680);
+    assert.ok(curlArcLength(120, 48) > 120);
+  });
+
+  check("curlGeometry: corner lands within <1.5px, pure rigid det=+1, zero seam slip, convex shadow", () => {
+    for (const spineLeft of [true, false]) {
+      const stageW = 900;
+      const stageH = 600;
+      const cell = spineLeft
+        ? { x: 450, y: 0, w: 450, h: stageH }
+        : { x: 0, y: 0, w: 450, h: stageH };
+      const { grab, mirror } = curlAnchors(cell.x, cell.w, spineLeft, stageH, stageH / 2);
+      const ctrl = curlArcControl(grab, mirror, stageH, 0.045 * cell.w);
+
+      for (const k of [0.006, 0.05, 0.15, 0.35, 0.5, 0.65, 0.8, 0.92, 1.0]) {
+        const pt = quadBezier(grab, ctrl, mirror, k);
+        const geo = curlGeometry(grab, pt, cell, mirror, {
+          perspective: 1600,
+          stageW,
+          stageH,
+        });
+        assert.ok(geo !== null, `geo non-null at k=${k}`);
+
+        // 1a. Grabbed corner lands accurately at `pt`
+        const landed = curlPlacePoint(
+          geo.tangent,
+          geo.out,
+          geo.tangentDir,
+          geo.radius,
+          geo.sG,
+          0,
+        );
+        assert.ok(
+          Math.hypot(landed.c.x - pt.x, landed.c.y - pt.y) < 1.5,
+          `Corner lands at pt (k=${k})`,
+        );
+
+        // 1b. Strips cover [sMin, sMax] without gaps, small step angles
+        assert.ok(Math.abs(geo.strips[0]!.s0 - geo.sMin) < 1);
+        assert.ok(Math.abs(geo.strips[geo.strips.length - 1]!.s1 - geo.sMax) < 1);
+        for (let i = 1; i < geo.strips.length; i++) {
+          assert.ok(Math.abs(geo.strips[i]!.s0 - geo.strips[i - 1]!.s1) < 1e-6);
+          assert.ok(Math.abs(geo.strips[i]!.theta - geo.strips[i - 1]!.theta) <= 0.25);
+        }
+
+        // 1c. Every strip is a pure rigid 3D rotation (det = +1) AND visible face is NEVER mirrored on screen!
+        for (const st of geo.strips) {
+          const m = st.matrix;
+          const det =
+            m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) -
+            m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) +
+            m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!);
+          assert.ok(Math.abs(det - 1) < 1e-3, `det=+1, got ${det}`);
+
+          // applyStripMatrix center check
+          const [cx3, cy3, cz3] = applyStripMatrix(st, st.w / 2, st.h / 2);
+          assert.ok(Math.hypot(cx3 - st.center.x, cy3 - st.center.y) < 1e-6);
+          assert.ok(Math.abs(cz3 - st.z) < 1e-6);
+          const fMat = parseCssMatrix(st.renderFrontMatrix3d);
+          const bMat = parseCssMatrix(st.renderBackMatrix3d);
+          const fcMat = parseCssMatrix(st.renderContentMatrix);
+          const bcMat = parseCssMatrix(st.renderContentBackMatrix);
+          const pFrontEdge = projectPagePixelToScreen(
+            cell.w,
+            100,
+            fcMat,
+            st.renderW,
+            st.h,
+            fMat,
+            stageW,
+            stageH,
+          );
+          const pBackEdge = projectPagePixelToScreen(
+            0,
+            100,
+            bcMat,
+            st.renderW,
+            st.h,
+            bMat,
+            stageW,
+            stageH,
+          );
+          assert.ok(Math.hypot(pFrontEdge.x - pBackEdge.x, pFrontEdge.y - pBackEdge.y) < 0.05);
+
+          // Screen-space text orientation check on whichever face is actually visible!
+          // Skip near-90° grazing strips (< 4° from edge-on) where foreshortening approaches 0.
+          const active3d = st.visibleFace === "back" ? bMat : fMat;
+          const active2d = st.visibleFace === "back" ? bcMat : fcMat;
+          const o = projectPagePixelToScreen(100, 100, active2d, st.renderW, st.h, active3d, stageW, stageH);
+          const rx = projectPagePixelToScreen(140, 100, active2d, st.renderW, st.h, active3d, stageW, stageH);
+          const dy = projectPagePixelToScreen(100, 140, active2d, st.renderW, st.h, active3d, stageW, stageH);
+          const screenWidth40 = rx.x - o.x;
+          if (Math.abs(Math.cos(st.theta)) > 0.12) {
+            assert.ok(
+              screenWidth40 > 0,
+              `Visible face (${st.visibleFace}) text MUST read left-to-right (never mirrored)! Got dx=${screenWidth40} at theta=${st.theta}, k=${k}, spineLeft=${spineLeft}`,
+            );
+            assert.ok(
+              dy.y - o.y > 0,
+              `Visible face (${st.visibleFace}) text MUST be upright!`,
+            );
+          }
+        }
+
+        // 1d. Shadow polygon is strictly convex (never self-intersecting bowtie)
+        if (geo.shadowPoly.length >= 3) {
+          const poly = geo.shadowPoly;
+          for (let i = 0; i < poly.length; i++) {
+            const a = poly[i]!;
+            const b = poly[(i + 1) % poly.length]!;
+            const c = poly[(i + 2) % poly.length]!;
+            const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+            assert.ok(cross >= -1e-3, `Convex shadow winding failed: cross=${cross}`);
+          }
+        }
+      }
+    }
+  });
+
+  check("CurlLeaf SSR mounts all 18 strip slots with populated front/back faces even at FLIP_MOUNT_K", () => {
+    const cellW = 450;
+    const height = 600;
+    const { grab, mirror } = curlAnchors(450, cellW, true, height, height / 2);
+    const ctrl = curlArcControl(grab, mirror, height, 0.045 * cellW);
+    const pt = quadBezier(grab, ctrl, mirror, FLIP_MOUNT_K);
+    const html = renderToStaticMarkup(
+      React.createElement(CurlLeaf, {
+        width: 900,
+        height,
+        cellX: 450,
+        cellW,
+        grab,
+        point: pt,
+        mirror,
+        frontBg: "#ffffff",
+        backBg: "#ffffff",
+        front: React.createElement("span", { className: "front-marker" }, "FRONT"),
+        back: React.createElement("span", { className: "back-marker" }, "BACK"),
+      }),
+    );
+    const frontCount = (html.match(/front-marker/g) ?? []).length;
+    const backCount = (html.match(/back-marker/g) ?? []).length;
+    assert.equal(frontCount, CURL_LEAF_MAX_STRIPS);
+    assert.equal(backCount, CURL_LEAF_MAX_STRIPS);
+    assert.equal(CURL_STRIP_COUNT, 16);
+  });
+
+  // =========================================================================
+  // 2. SMOOTH REAL-PAPER TWEEN & NO FRAME JUMPS
+  // =========================================================================
+  check("FLIP_MOUNT_K starts within <6px of rest edge with gentle initial velocity and vertical sweep", () => {
+    assert.ok(Math.abs(easeInOutCubic(FLIP_MOUNT_T) - FLIP_MOUNT_K) < 1e-9);
+    const cell = { x: 450, y: 0, w: 450, h: 600 };
+    const { grab, mirror } = curlAnchors(cell.x, cell.w, true, cell.h, cell.h / 2);
+    const ctrl = curlArcControl(grab, mirror, cell.h, 0.045 * cell.w);
+    const mountPt = quadBezier(grab, ctrl, mirror, FLIP_MOUNT_K);
+    const initialJumpPx = Math.hypot(mountPt.x - grab.x, mountPt.y - grab.y);
+    assert.ok(initialJumpPx > 2 && initialJumpPx < 8, `No initial frame jump: ${initialJumpPx}px`);
+    assert.ok(foldGeometry(grab, mountPt, cell, { x: 0, y: 0, w: 1350, h: 600 }) !== null);
+    for (const k of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+      const p = quadBezier(grab, ctrl, mirror, k);
+      assert.ok(flipAxisTiltDeg(grab, p) < 6.5, "Vertical sweep parallel to spine");
+    }
+  });
+
+  check("tweenPoint clamps OS hiccup frame delta so leaf never teleports in 1 frame", () => {
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    let cb: FrameRequestCallback | null = null;
+    globalThis.requestAnimationFrame = (fn: FrameRequestCallback) => {
+      cb = fn;
+      return 1;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+    try {
+      const visited: number[] = [];
+      let done = false;
+      tweenPoint(
+        680,
+        easeInOutCubic,
+        (k) => ({ x: k * 1000, y: 0 }),
+        (p) => visited.push(p.x),
+        () => {
+          done = true;
+        },
+        0,
+        FLIP_MOUNT_T,
+      );
+      cb!(100);
+      // Simulate a 400ms OS GC freeze on the very next frame:
+      cb!(500);
+      assert.ok(!done, "Must not finish in 1 hiccup frame");
+      assert.ok(visited[1]! - visited[0]! < 180, "Delta clamped smoothly");
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  });
+
+  check("clampDragPoint, clampPullAngle, ensureFoldPoint, dragFrac, dragSettleMs", () => {
+    const grab = { x: 900, y: 580 };
+    const mirror = { x: 0, y: 580 };
+    const clamped = clampPullAngle(grab, clampDragPoint(grab, mirror, 700, 100, 600), 40);
+    assert.ok(flipAxisTiltDeg(grab, clamped) <= 40.01);
+    const safe = ensureFoldPoint(grab, grab, { x: 450, y: 0, w: 450, h: 600 }, { x: 0, y: 0, w: 1350, h: 600 });
+    assert.ok(Math.hypot(safe.x - grab.x, safe.y - grab.y) >= 2);
+    assert.ok(dragFrac(grab, mirror, lerpPt(grab, mirror, 0.5)) > 0.49);
+    assert.ok(dragSettleMs(grab, mirror, mirror) === 170);
+    assert.ok(easeOutCubic(0.5) > 0.8);
+  });
+
+  // =========================================================================
+  // 3. SPREADS, MANGA RTL, LAYOUT & COVER TRANSITIONS
+  // =========================================================================
+  check("2-page & 1-page LTR and Manga RTL reading sequences cover every page 0..N-1", () => {
+    assert.equal(resolveInitialRtl("cbz", undefined, false), true);
+    assert.equal(resolveInitialRtl("cbr", undefined, false), true);
+    assert.equal(resolveInitialRtl("epub", undefined, false), false);
+    assert.equal(resolveInitialRtl("cbz", false, false), false);
+
+    // Manga RTL 6 pages: (null, 0), (2, 1), (4, 3), (null, 5)
+    assert.deepEqual(spreadSides(0, true, true, 6), { left: null, right: 0 });
+    assert.deepEqual(spreadSides(1, true, true, 6), { left: 2, right: 1 });
+    assert.deepEqual(spreadSides(3, true, true, 6), { left: 4, right: 3 });
+    assert.deepEqual(spreadSides(5, true, true, 6), { left: null, right: 5 });
+
+    for (const twoPage of [true, false]) {
+      for (const rtl of [true, false]) {
+        const seen: number[] = [];
+        let s: number | null = spreadStartForPage(0, twoPage, rtl, 7);
+        while (s !== null) {
+          const sides = spreadSides(s, twoPage, rtl, 7);
+          const ordered = rtl
+            ? [sides.right, sides.left]
+            : [sides.left, sides.right];
+          for (const p of ordered) if (p !== null) seen.push(p);
+          s = nextSpreadStart(s, 1, twoPage, rtl, 7);
+        }
+        assert.deepEqual(seen, [0, 1, 2, 3, 4, 5, 6]);
+      }
+    }
+
+    // Back-face factor sanity
+    assert.ok(backFaceVisible(0.75));
+    assert.ok(backFaceFactor(0.75, true, false) > 0);
+    assert.ok(frontFaceFactor(0.25, true) > 0);
+
+    // Mid-book flipBaseSides
+    const lf = leafForFlip(1, 1, true, true, 6)!;
+    assert.equal(lf.front, 2);
+    assert.equal(lf.back, 3);
+    assert.deepEqual(flipBaseSides(lf, 1, true, true, 6), { left: 4, right: 1 });
+
+    // Lookahead covers both directions
+    assert.deepEqual(lookaheadPages(2, true, false, 8), [0, 1, 4, 5]);
+  });
+
+  check("computeSpreadLayout & spreadVisualRect center cleanly without left clipping", () => {
+    const l = computeSpreadLayout({
+      vpW: 1920,
+      vpH: 1080,
+      baseH: 560,
+      leftAspect: 0.7,
+      rightAspect: 0.7,
+      twoPage: true,
+      useAspectSlots: true,
+      fit: "page",
+      zoom: 1,
+    });
+    const rect = spreadVisualRect(l, "top left");
+    assert.ok(Math.abs(rect.left - (1920 - rect.width) / 2) < 0.01);
+  });
+
+  // =========================================================================
+  // 4. 400MB MOBI BENCHMARK (< 2 SECONDS) + REAL MOBI SPEC + LEGACY FIXTURES
+  // =========================================================================
+  await checkAsync("Open 412MB Illustrated MOBI in well under 2 seconds (<2000ms)", async () => {
+    const mobi = createVirtualMobi({
+      textRecordCount: 800,
+      targetFileSize: 412 * 1024 * 1024,
+      useDivsOnly: true,
+    });
+    assert.ok(mobi.totalSize > 400 * 1024 * 1024);
+
+    const t0 = performance.now();
+    const book = await openMobiLazy("Conde_koma_1.mobi", mobi.totalSize, "Fallback", mobi.readRange);
+    const p0 = await book.loadPage(0);
+    const p1 = await book.loadPage(1);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(book.title, "Conde Koma Tập 1 (412MB)");
+    assert.ok(book.total > 100);
+    assert.ok(p0.content.includes("data:image/jpeg;base64,"));
+    assert.ok(p1.content.length > 100);
+    assert.ok(book.bytesReadAtOpen < 10 * 1024 * 1024, "Lazy open must only read index + text");
+    assert.ok(elapsedMs < 2000, `412MB MOBI took ${elapsedMs.toFixed(1)}ms (> 2000ms limit!)`);
+    console.log(`  ✓ 412MB Illustrated MOBI opened + rendered spread in ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  await checkAsync("Open 412MB Massive-Text Omnibus MOBI (40,000 text records) in < 2 seconds", async () => {
+    const mobi = createVirtualMobi({
+      textRecordCount: 40000,
+      targetFileSize: 412 * 1024 * 1024,
+    });
+    const t0 = performance.now();
+    const book = await openMobiLazy("Omnibus_412MB.mobi", mobi.totalSize, "Fallback", mobi.readRange);
+    const p0 = await book.loadPage(0);
+    const pMid = await book.loadPage(10000);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(book.total, 20000);
+    assert.ok(p0.content.includes("Đây là một đoạn văn dài"));
+    assert.ok(pMid.content.includes("data:image/jpeg;base64,"));
+    assert.ok(book.bytesReadAtOpen < 2 * 1024 * 1024);
+    assert.ok(elapsedMs < 2000, `412MB Omnibus MOBI took ${elapsedMs.toFixed(1)}ms`);
+    console.log(`  ✓ 412MB Massive-Text MOBI (20,000 pages) opened in ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  check("MOBI PalmDOC LZ77, extraFlags trailing bytes, legacy fixture & error codes", () => {
+    // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
+    assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
+    assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
+
+    // Full in-memory parseMobi on a synthetic 2-record MOBI buffer
+    const smallRec = makePalmDocRecord("<p>Trang thử nghiệm parseMobi</p>");
+    const r0 = new Uint8Array(32);
+    const rv = new DataView(r0.buffer);
+    rv.setUint16(0, 2, false);
+    rv.setUint32(4, 34, false);
+    rv.setUint16(8, 1, false);
+    rv.setUint16(10, 4096, false);
+    r0.set(new TextEncoder().encode("MOBI"), 16);
+    rv.setUint32(20, 16, false);
+    rv.setUint32(28, 65001, false);
+    const pdb = new Uint8Array(78 + 16 + r0.length + smallRec.length);
+    pdb.set(new TextEncoder().encode("TestBook"), 0);
+    pdb.set(new TextEncoder().encode("BOOKMOBI"), 60);
+    const pv = new DataView(pdb.buffer);
+    pv.setUint16(76, 2, false);
+    pv.setUint32(78, 94, false);
+    pv.setUint32(86, 94 + r0.length, false);
+    pdb.set(r0, 94);
+    pdb.set(smallRec, 94 + r0.length);
+    const parsed = parseMobi(pdb, "Fallback");
+    assert.equal(parsed.title, "Fallback");
+    assert.ok(parsed.pages[0]!.content.includes("Trang thử nghiệm parseMobi"));
+
+    assert.equal(resolveMobiImageRecord(1, 50, 100), 50);
+    assert.equal(resolveMobiImageRecord(3, 50, 100), 52);
+    assert.equal(resolveMobiImageRecord(2, 0, 10), 2);
+
+    // DRM error check
+    const drmR0 = new Uint8Array(64);
+    const dv = new DataView(drmR0.buffer);
+    dv.setUint16(0, 2, false);
+    dv.setUint16(10, 4096, false);
+    dv.setUint16(12, 2, false);
+    drmR0.set(new TextEncoder().encode("MOBI"), 16);
+    assert.throws(() => parseMobiHeader(drmR0, "DRM"), /MOBI_DRM/);
+
+    // HUFF/CDIC error check
+    const huffR0 = new Uint8Array(64);
+    new DataView(huffR0.buffer).setUint16(0, 17480, false);
+    huffR0.set(new TextEncoder().encode("MOBI"), 16);
+    assert.throws(() => parseMobiHeader(huffR0, "HUFF"), /MOBI_HUFF/);
+
+    // Plaintext MOBI body + splitPages tag safety
+    const plainBody = mobiBodyHtml("Đoạn một.\n\nĐoạn hai.");
+    assert.ok(plainBody.includes("<p>Đoạn một.</p>"));
+    const tagHtml = `${"a".repeat(5990)}<img data-mobi-rec="12345" />${"b".repeat(200)}`;
+    const sp = splitPages(tagHtml, 6000);
+    assert.equal(sp.length, 2);
+    assert.ok(sp[0]!.indexOf("<img") === -1 && sp[1]!.startsWith('<img data-mobi-rec="12345" />'));
+    assert.equal(new TextDecoder().decode(palmdocDecompress(new Uint8Array([0x48, 0xe5, 0x6c, 0x6c, 0x6f]))), "H ello");
+  });
+
+  // =========================================================================
+  // 5. PROTOCOL URLS (WINDOWS WEBVIEW2 + STANDALONE), EPUB, CACHE & HELPERS
+  // =========================================================================
+  check("mio-page URL builder & parser supports Windows WebView2 http://mio-page.localhost and standalone", () => {
+    const u1 = pageUrl("cbz", "E:\\Truyện\\Tập 1.cbz", 12);
+    assert.ok(isPageUrl(u1));
+    const p1 = parsePageUrl(u1);
+    assert.deepEqual(p1, {
+      kind: "cbz",
+      path: "E:\\Truyện\\Tập 1.cbz",
+      index: 12,
+      resource: "12",
+    });
+
+    // Simulate Windows WebView2 Tauri v2 convertFileSrc
+    const g = globalThis as Record<string, unknown>;
+    g.__TAURI_INTERNALS__ = {
+      convertFileSrc: (fp: string, proto = "asset") => `http://${proto}.localhost/${encodeURIComponent(fp)}`,
+    };
+    try {
+      const winCbz = pageUrl("cbz", "E:\\Manga\\Vol 1.cbz", 5);
+      assert.ok(winCbz.startsWith("http://mio-page.localhost/cbz/"));
+      assert.ok(isPageUrl(winCbz));
+      assert.deepEqual(parsePageUrl(winCbz), {
+        kind: "cbz",
+        path: "E:\\Manga\\Vol 1.cbz",
+        index: 5,
+        resource: "5",
+      });
+
+      const winEpub = pageUrl("epub", "E:\\Books\\Novel.epub", "OEBPS/Images/cover.jpg");
+      assert.deepEqual(parsePageUrl(winEpub), {
+        kind: "epub",
+        path: "E:\\Books\\Novel.epub",
+        index: -1,
+        resource: "OEBPS/Images/cover.jpg",
+      });
+    } finally {
+      delete g.__TAURI_INTERNALS__;
+    }
+  });
+
+  check("EPUB chapter HTML sanitizer & relative image URL resolver", () => {
+    assert.equal(
+      resolveEpubHref("OEBPS/Text/ch01.xhtml", "../Images/Cover%20Art.jpg"),
+      "OEBPS/Images/Cover Art.jpg",
+    );
+    assert.equal(resolveEpubHref("OEBPS/ch01.xhtml", "https://example.com/a.jpg"), null);
+
+    const cleaned = prepareEpubChapterHtml(
+      `<html><head><style>body{background:#000!important}</style></head><body><h1>Chương 1</h1><img src="../Images/p1.png"/><svg><image xlink:href="../Images/cover.jpg"/></svg></body></html>`,
+      "D:/Books/test.epub",
+      "OEBPS/Text/c1.xhtml",
+    );
+    assert.ok(!cleaned.includes("<style>"));
+    assert.ok(cleaned.includes("OEBPS%2FImages%2Fp1.png"));
+    assert.ok(cleaned.includes("OEBPS%2FImages%2Fcover.jpg"));
+  });
+
+  await checkAsync("WarmImageCache(24), PendingMap deduplication, files base64 & MIME", async () => {
+    const warm = new WarmImageCache();
+    for (let i = 0; i < 28; i++) {
+      warm.add(`u${i}`, {} as HTMLImageElement);
+    }
+    assert.equal(warm.size, 24);
+    assert.ok(!warm.has("u0") && warm.has("u27"));
+
+    const pm = new PendingMap();
+    let calls = 0;
+    await Promise.all([
+      pm.start(3, async () => {
+        calls++;
+        await new Promise((r) => setTimeout(r, 10));
+      }),
+      pm.start(3, async () => {
+        calls++;
+      }),
+    ]);
+    assert.equal(calls, 1);
+    assert.ok(!pm.has(3));
+
+    const sample = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 255]);
+    assert.equal(sniffImageMime(sample), "image/png");
+    assert.deepEqual(Array.from(b64ToBytes(bytesToB64(sample))), Array.from(sample));
+  });
+
+  check("Crop, Search, Stats, TTS, Dictionary & OPDS modules stay 100% functional", () => {
+    assert.deepEqual(clampCrop({ top: 10, right: 10, bottom: 10, left: 10 }), {
+      top: 10,
+      right: 10,
+      bottom: 10,
+      left: 10,
+    });
+    assert.equal(cropImgStyle({ top: 10, right: 10, bottom: 0, left: 0 }).width, "111.11111111111111%");
+
+    const px = new Uint8ClampedArray(20 * 20 * 4).fill(255);
+    for (let y = 4; y < 16; y++) {
+      for (let x = 4; x < 16; x++) {
+        const o = (y * 20 + x) * 4;
+        px[o] = 20;
+        px[o + 1] = 20;
+        px[o + 2] = 20;
+      }
+    }
+    const margins = detectMargins(px, 20, 20);
+    assert.equal(margins.top, 20);
+    assert.equal(margins.left, 20);
+
+    assert.equal(stripHtml("<p>Xin <b>chào</b></p>"), "Xin chào");
+    assert.deepEqual(findAll("Alo alo 123 alo", "ALO"), [0, 4, 12]);
+    assert.equal(searchTextPages([{ label: "T1", text: "Hello world" }], "world").length, 1);
+    assert.equal(
+      matchRects("hello world", [{ start: 6, end: 11, x: 10, y: 20, w: 50, h: 12, str: "world" }], "world").length,
+      1,
+    );
+
+    const d0 = dayNumber(Date.now());
+    assert.equal(computeStreak([d0 - 2, d0 - 1, d0], d0), 3);
+    assert.equal(formatDuration(3660), "1 giờ 1 phút");
+    assert.ok(weekdayLabel(0).length >= 2);
+    assert.equal(weekDeltaPct(200, 100), 100);
+    assert.equal(weekTotals([{ day: 10, seconds: 120, pages: 5 }], 10).pages, 5);
+
+    assert.equal(splitSentences("Câu một. Câu hai! Câu ba?").length, 3);
+    assert.ok(findLoose("Xin   chào\nbạn", "Xin chào bạn") === 0);
+
+    const dict = parseDictionaryJson(
+      [{ word: "book", phonetic: "bʊk", meanings: [{ partOfSpeech: "noun", definitions: [{ definition: "A written work" }] }] }],
+      "book",
+    );
+    assert.equal(dict?.word, "book");
+    assert.ok(wiktionaryUrl("sách", "vi").includes("vi.wiktionary.org"));
+
+    assert.ok(isBookLink("application/epub+zip", "/b/1"));
+    assert.equal(guessExt("application/pdf", "/x"), ".pdf");
+    assert.equal(sanitizeFilename('A:B*C?"<>|'), "A_B_C_____");
+    const opds = parseOpdsJson(
+      {
+        metadata: { title: "Kệ OPDS" },
+        publications: [
+          {
+            metadata: { title: "Sách A", authors: ["Tác giả 1"] },
+            links: [{ rel: "acquisition", type: "application/epub+zip", href: "/dl/a.epub" }],
+          },
+        ],
+      },
+      "http://localhost:8080/opds",
+    );
+    assert.equal(opds.entries[0]?.acquisitions[0]?.url, "http://localhost:8080/dl/a.epub");
+  });
+
+  console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
+}
+
+runAllTests().catch((err) => {
+  console.error("TEST FAILED:", err);
+  process.exit(1);
+});
