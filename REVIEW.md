@@ -52,6 +52,7 @@ trong `src/lib/curl.ts` (port từ bản web mà Thiện từng khen "đọc th�
   giữ nguyên; thư mục duyệt kiểu Explorer; fullscreen chìm thật (F, Esc thoát);
   manga RTL: bìa đứng một mình bên phải, spread (2,3), (4,5).
 - Chân sidebar luôn hiện đúng số phiên bản đang chạy (để biết máy đang chạy bản nào).
+- CSP trong `src-tauri/tauri.conf.json`: `connect-src` giữ `https:` (cùng `mio-page:` và `http(s)://mio-page.localhost`) vì cần cho nguồn OPDS người dùng tự nhập, tra từ điển trực tuyến và kiểm tra bản cập nhật GitHub Releases; đã bỏ `http:` và `wss:`.
 - `tsc` + build + test sạch mới được coi là xong một vòng.
 - **Không đưa bản nửa vời.** Chưa kiểm kỹ thì ghi rõ phần nào chưa kiểm được, đừng ghi đã xong.
 

@@ -1,5 +1,5 @@
 [build-dependencies]
-tauri-build = { version = "2", features = ["config-json5"] }
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.22"
@@ -8,7 +8,7 @@ rusqlite = { features = ["bundled"], version = "0.32" }
 serde = { features = ["derive"], version = "1" }
 serde_json = "1"
 sha2 = "0.10"
-tauri = { features = ["config-json5"], version = "2" }
+tauri = { features = [], version = "2" }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 zip = "2"
