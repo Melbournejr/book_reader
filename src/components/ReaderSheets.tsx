@@ -72,6 +72,7 @@ function SheetShell({
 export interface MenuProps extends CommonProps {
   bookInfo: string;
   isComic: boolean;
+  showDirectionChoice: boolean;
   isTextBook: boolean;
   immersive: boolean;
   onToggleImmersive: () => void;
@@ -135,6 +136,29 @@ export function MenuSheet(p: MenuProps) {
 
   return (
     <SheetShell title="Tùy chọn đọc" onClose={p.onClose} onOpenSheet={p.onOpenSheet}>
+      {p.showDirectionChoice && (
+        <div className="dir-block">
+          <p className="mgroup">Chiều đọc</p>
+          <div className="seg dir-seg" role="group" aria-label="Chiều đọc">
+            <button
+              type="button"
+              className={!p.rtl ? "on" : ""}
+              aria-pressed={!p.rtl}
+              onClick={() => p.onSetRtl(false)}
+            >
+              Trái → Phải
+            </button>
+            <button
+              type="button"
+              className={p.rtl ? "on" : ""}
+              aria-pressed={p.rtl}
+              onClick={() => p.onSetRtl(true)}
+            >
+              Phải → Trái · Manga Nhật
+            </button>
+          </div>
+        </div>
+      )}
       <p className="mgroup">Đọc</p>
       <button className="mitem" onClick={p.onToggleImmersive}>
         <span className="mi-ic">⛶</span>
@@ -152,13 +176,6 @@ export function MenuSheet(p: MenuProps) {
           </button>
         </div>
       </div>
-      {p.isComic && (
-        <div className="mitem" style={{ cursor: "default" }}>
-          <span className="mi-ic">⇄</span>
-          <span className="mi-label">Đọc phải → trái (manga)</span>
-          <Switch on={p.rtl} onToggle={() => p.onSetRtl(!p.rtl)} label="Đọc phải sang trái" />
-        </div>
-      )}
       {p.isComic && (
         <>
           <div className="mitem" style={{ cursor: "default" }}>

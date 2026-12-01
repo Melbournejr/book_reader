@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -43,11 +43,81 @@ pub struct CbzPage {
     pub data_url: String,
 }
 
+const MOBI_SLICE_CACHE_MAX_ENTRIES: usize = 32;
+const MOBI_SLICE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+pub struct MobiSliceEntry {
+    pub key: (String, u64, u64),
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+}
+
+/// Cache LRU nhỏ (tối đa 32 lát / 32 MB) cho lát ảnh MOBI gần đây để lật trang
+/// và nhiều lát CurlLeaf cùng đọc 1 ảnh không phải mở file + đọc đĩa lặp lại.
+#[derive(Default)]
+pub struct MobiSliceCache {
+    pub entries: VecDeque<MobiSliceEntry>,
+    pub total_bytes: usize,
+}
+
+impl MobiSliceCache {
+    pub fn get(&mut self, path: &str, offset: u64, length: u64) -> Option<(Vec<u8>, &'static str)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.key.1 == offset && e.key.2 == length && e.key.0 == path)?;
+        let entry = self.entries.remove(pos)?;
+        let res = (entry.bytes.clone(), entry.mime);
+        self.entries.push_back(entry);
+        Some(res)
+    }
+
+    pub fn insert(
+        &mut self,
+        path: String,
+        offset: u64,
+        length: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+    ) {
+        if bytes.len() > MOBI_SLICE_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.key.1 == offset && e.key.2 == length && e.key.0 == path)
+        {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+            }
+        }
+        while self.entries.len() >= MOBI_SLICE_CACHE_MAX_ENTRIES
+            || self.total_bytes + bytes.len() > MOBI_SLICE_CACHE_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.total_bytes += bytes.len();
+        self.entries.push_back(MobiSliceEntry {
+            key: (path, offset, length),
+            bytes,
+            mime,
+        });
+    }
+}
+
 pub struct AppState {
     pub db_path: Mutex<PathBuf>,
     /// Cache chỉ mục CBZ theo đường dẫn (xem cbz_entries): đọc 1 lần rồi
     /// dùng lại cho mọi trang, tránh quét lại cả file mỗi lần lật trang.
     pub cbz_cache: Mutex<HashMap<String, CbzIndexCache>>,
+    /// Cache LRU các lát ảnh MOBI vừa đọc gần đây (theo path + offset + length).
+    pub mobi_slice_cache: Mutex<MobiSliceCache>,
+    /// Giữ mở handle file MOBI gần nhất để tránh `File::open` lặp lại mỗi ảnh.
+    pub mobi_file: Mutex<Option<(String, File)>>,
 }
 
 /// Chỉ mục CBZ đã sắp xếp tự nhiên: (chỉ số trong ZIP, tên file).
@@ -561,6 +631,75 @@ fn parse_protocol_uri(uri: &http::Uri) -> Option<(String, String, String)> {
     Some((kind, percent_decode(enc_path), tail.to_string()))
 }
 
+fn read_slice_from_file(f: &mut File, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(length.min(16 * 1024 * 1024) as usize);
+    f.by_ref().take(length).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_mobi_slice(
+    file_path: &str,
+    offset: u64,
+    length: u64,
+    state: Option<&AppState>,
+) -> Result<(Vec<u8>, &'static str), (http::StatusCode, &'static str)> {
+    if let Some(st) = state {
+        if let Ok(mut cache) = st.mobi_slice_cache.lock() {
+            if let Some(hit) = cache.get(file_path, offset, length) {
+                return Ok(hit);
+            }
+        }
+    }
+
+    let buf = if let Some(st) = state {
+        let mut guard = st
+            .mobi_file
+            .lock()
+            .map_err(|_| (http::StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))?;
+        let mut cached_read = None;
+        if let Some((ref open_path, ref mut f)) = *guard {
+            if open_path == file_path {
+                if let Ok(b) = read_slice_from_file(f, offset, length) {
+                    if !b.is_empty() {
+                        cached_read = Some(b);
+                    }
+                }
+            }
+        }
+        if let Some(b) = cached_read {
+            b
+        } else {
+            let mut f = File::open(file_path)
+                .map_err(|_| (http::StatusCode::NOT_FOUND, "book not found"))?;
+            let b = read_slice_from_file(&mut f, offset, length)
+                .map_err(|_| (http::StatusCode::NOT_FOUND, "read failed"))?;
+            if b.is_empty() {
+                return Err((http::StatusCode::NOT_FOUND, "read failed"));
+            }
+            *guard = Some((file_path.to_string(), f));
+            b
+        }
+    } else {
+        let mut f = File::open(file_path)
+            .map_err(|_| (http::StatusCode::NOT_FOUND, "book not found"))?;
+        let b = read_slice_from_file(&mut f, offset, length)
+            .map_err(|_| (http::StatusCode::NOT_FOUND, "read failed"))?;
+        if b.is_empty() {
+            return Err((http::StatusCode::NOT_FOUND, "read failed"));
+        }
+        b
+    };
+
+    let mime = sniff_image_mime(&buf, "");
+    if let Some(st) = state {
+        if let Ok(mut cache) = st.mobi_slice_cache.lock() {
+            cache.insert(file_path.to_string(), offset, length, buf.clone(), mime);
+        }
+    }
+    Ok((buf, mime))
+}
+
 fn page_response(uri: &http::Uri, state: Option<&AppState>) -> http::Response<Vec<u8>> {
     let err = |status: http::StatusCode, msg: &str| {
         http::Response::builder()
@@ -606,18 +745,10 @@ fn page_response(uri: &http::Uri, state: Option<&AppState>) -> http::Response<Ve
             if length == 0 || length > 64 * 1024 * 1024 {
                 return err(http::StatusCode::BAD_REQUEST, "empty or oversized mobi image");
             }
-            let Ok(mut f) = File::open(&file_path) else {
-                return err(http::StatusCode::NOT_FOUND, "book not found");
-            };
-            if f.seek(SeekFrom::Start(offset)).is_err() {
-                return err(http::StatusCode::NOT_FOUND, "seek failed");
+            match read_mobi_slice(&file_path, offset, length, state) {
+                Ok(hit) => hit,
+                Err((status, msg)) => return err(status, msg),
             }
-            let mut buf = Vec::with_capacity(length as usize);
-            if f.take(length).read_to_end(&mut buf).is_err() || buf.is_empty() {
-                return err(http::StatusCode::NOT_FOUND, "read failed");
-            }
-            let m = sniff_image_mime(&buf, "");
-            (buf, m)
         }
         "epub" => {
             let entry_href = percent_decode(&tail);
@@ -665,6 +796,8 @@ fn main() {
             app.manage(AppState {
                 db_path: Mutex::new(db_path),
                 cbz_cache: Mutex::new(HashMap::new()),
+                mobi_slice_cache: Mutex::new(MobiSliceCache::default()),
+                mobi_file: Mutex::new(None),
             });
             Ok(())
         })

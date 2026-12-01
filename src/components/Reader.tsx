@@ -54,6 +54,11 @@ import {
   type SheetKind,
 } from "./ReaderSheets";
 import { isComicFormat } from "../lib/spread";
+import {
+  extractPageImageUrls,
+  isFullPageImageHtml,
+  isImageBookPages,
+} from "../lib/pageImages";
 
 export interface ReaderPage {
   /** Ảnh (URL protocol `mio-page://` hoặc data URL) hoặc HTML chương EPUB. */
@@ -446,13 +451,15 @@ export default function Reader({
     }
   }, []);
 
-  // Nạp cache ban đầu từ trang đã nạp sẵn.
-  useEffect(() => {
+  // Nạp cache ban đầu từ trang đã nạp sẵn (đồng bộ trong lần render đầu để
+  // nhận diện đúng MOBI/EPUB dạng truyện ảnh ngay từ khung hình đầu tiên).
+  const seededCacheRef = useRef(false);
+  if (!seededCacheRef.current) {
+    seededCacheRef.current = true;
     initialPages.forEach((p, i) => {
       if (p) cacheRef.current.set(i, p);
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }
 
   // `cur` = trang đầu tiên theo thứ tự đọc của spread đang mở.
   const cur = Math.min(spread, Math.max(0, total - 1));
@@ -470,8 +477,33 @@ export default function Reader({
   const right = shownSides.right !== null ? cacheRef.current.get(shownSides.right) : undefined;
   const leftIndex = shownSides.left;
   const rightIndex = shownSides.right;
-  // Spread tiếp theo theo chiều đọc (để nạp trước khi lật tới).
+  // Spread trước và sau theo chiều đọc (để nạp trước + tắt nút mép đúng chiều).
+  const prevSpread = nextSpreadStart(cur, -1, twoPage, rtl, total);
   const nextSpread = nextSpreadStart(cur, 1, twoPage, rtl, total);
+
+  // Nhận diện truyện tranh HOẶC MOBI/EPUB có các trang là ảnh toàn trang (manga).
+  // cacheVersion đảm bảo đánh giá lại khi các trang mẫu đầu tiên vừa nạp xong.
+  const sampledPages: ReaderPage[] = [];
+  if (cacheVersion >= 0) {
+    for (const p of cacheRef.current.values()) {
+      sampledPages.push(p);
+      if (sampledPages.length >= 6) break;
+    }
+  }
+  const isFullPageImageBook = isImageBookPages(format, sampledPages);
+  const showDirectionChoice = isComic || isFullPageImageBook;
+
+  // Hỏi chiều đọc đúng 1 lần khi mở sách manga/truyện ảnh chưa từng lưu chiều đọc.
+  const directionPromptAskedRef = useRef(initialSettings?.rtl !== undefined);
+  const [directionPromptOpen, setDirectionPromptOpen] = useState(
+    () => initialSettings?.rtl === undefined && showDirectionChoice,
+  );
+  useEffect(() => {
+    if (!directionPromptAskedRef.current && showDirectionChoice) {
+      directionPromptAskedRef.current = true;
+      setDirectionPromptOpen(true);
+    }
+  }, [showDirectionChoice]);
 
   // ---- Đo kích thước để tính zoom/fit ----
   // Trang ảnh thì mỗi slot ôm đúng tỉ lệ ảnh (v0.3.4, xem noteAspect):
@@ -485,7 +517,13 @@ export default function Reader({
   // không được đổi rộng giữa chừng, lá sẽ rách khỏi cell.
   const curLeft = curSides.left !== null ? cacheRef.current.get(curSides.left) : undefined;
   const curRight = curSides.right !== null ? cacheRef.current.get(curSides.right) : undefined;
-  const useAspectSlots = Boolean(curLeft?.isImage || curRight?.isImage || isComic);
+  const curLeftIsImg = Boolean(
+    curLeft && (curLeft.isImage || isFullPageImageHtml(curLeft.content)),
+  );
+  const curRightIsImg = Boolean(
+    curRight && (curRight.isImage || isFullPageImageHtml(curRight.content)),
+  );
+  const useAspectSlots = Boolean(curLeftIsImg || curRightIsImg || showDirectionChoice);
   const leftAspect =
     curSides.left !== null ? (aspectRef.current.get(curSides.left) ?? 0.72) : null;
   const rightAspect =
@@ -574,22 +612,40 @@ export default function Reader({
     void refreshHighlights();
   }, [refreshBookmarks, refreshHighlights]);
 
-  // ---- Lưu cài đặt riêng cuốn này (zoom/fit/crop/2-trang/manga/chữ/nền), debounce 500ms ----
+  // ---- Lưu cài đặt riêng cuốn này (zoom/fit/crop/2-trang/manga/chữ/nền) ----
+  const persistSettingsNow = useCallback(
+    (overrides: Partial<ReaderSettings> = {}) => {
+      void api
+        .historySettingsSave(
+          bookId,
+          JSON.stringify({
+            zoom,
+            fit,
+            crop,
+            twoPage,
+            rtl,
+            fontSize,
+            lineHeight,
+            fontSans,
+            pageTheme,
+            ...overrides,
+          }),
+        )
+        .catch(() => {});
+    },
+    [bookId, zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme],
+  );
+
   useEffect(() => {
     if (!settingsSavedRef.current) {
       settingsSavedRef.current = true;
       return;
     }
     const t = setTimeout(() => {
-      void api
-        .historySettingsSave(
-          bookId,
-          JSON.stringify({ zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme }),
-        )
-        .catch(() => {});
+      persistSettingsNow();
     }, 500);
     return () => clearTimeout(t);
-  }, [zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme, bookId]);
+  }, [persistSettingsNow]);
 
   // v0.3.8: nạp trang, dedup bằng PendingMap (bản web: pendingRef) —
   // trang đang inflight thì caller chờ đúng promise đó thay vì tiến
@@ -648,12 +704,99 @@ export default function Reader({
     [loadPage, total, pruneCacheAround],
   );
 
-  // Lật tới đâu nạp tới đó: spread hiện tại + spread đích.
+  // Giải mã trước cả trang ảnh thuần (CBZ/CBR/PDF) LẪN ảnh nhúng trong HTML
+  // (MOBI/EPUB `<img src="mio-page://...">`) vào chung WarmImageCache(24) để
+  // mọi cú lật vẽ bitmap ngay lập tức mà không bao giờ đợi decode giữa cú lật.
+  const decodeImages = useCallback(
+    async (indices: number[], pages: (ReaderPage | undefined)[]) => {
+      await Promise.all(
+        pages.map(async (p, k) => {
+          if (!p) return;
+          const idx = indices[k]!;
+          const urls = extractPageImageUrls(p);
+          if (urls.length === 0) {
+            decodedRef.current.add(idx);
+            return;
+          }
+          if (
+            decodedRef.current.has(idx) &&
+            urls.every((u) => warmImagesRef.current.has(u))
+          ) {
+            return;
+          }
+          let allOk = true;
+          await Promise.all(
+            urls.map(async (url, uIdx) => {
+              if (warmImagesRef.current.has(url)) return;
+              try {
+                const img = new Image();
+                img.decoding = "async";
+                img.src = url;
+                await img.decode();
+                warmImagesRef.current.add(url, img);
+                if (uIdx === 0 && (p.isImage || isFullPageImageHtml(p.content))) {
+                  noteAspect(idx, img.naturalWidth, img.naturalHeight);
+                }
+              } catch {
+                // Nếu URL protocol lỗi và trang ảnh thuần có fallback (cbz_page),
+                // nạp fallback vào cache + warm bitmap để không nháy đen/trống.
+                if (p.isImage && uIdx === 0 && p.fallback) {
+                  try {
+                    const dataUrl = await p.fallback();
+                    if (dataUrl) {
+                      const upgraded: ReaderPage = {
+                        ...p,
+                        content: dataUrl,
+                        fallback: undefined,
+                      };
+                      cacheRef.current.set(idx, upgraded);
+                      const img2 = new Image();
+                      img2.decoding = "async";
+                      img2.src = dataUrl;
+                      await img2.decode();
+                      warmImagesRef.current.add(dataUrl, img2);
+                      noteAspect(idx, img2.naturalWidth, img2.naturalHeight);
+                      return;
+                    }
+                  } catch {
+                    // Giữ slot nền trắng giấy, không chặn cú lật.
+                  }
+                }
+                allOk = false;
+              }
+            }),
+          );
+          if (allOk) decodedRef.current.add(idx);
+        }),
+      );
+    },
+    [noteAspect],
+  );
+
+  // Nạp + giải mã ngay spread hiện tại và spread kế tiếp (kể cả ảnh nhúng MOBI/EPUB).
   useEffect(() => {
-    const pages = [cur, cur + 1];
-    if (nextSpread !== null) pages.push(nextSpread, nextSpread + 1);
-    void ensure(pages);
-  }, [cur, nextSpread, ensure]);
+    const pages: number[] = [];
+    if (curSides.left !== null) pages.push(curSides.left);
+    if (curSides.right !== null) pages.push(curSides.right);
+    if (nextSpread !== null) {
+      const ns = spreadSides(nextSpread, twoPage, rtl, total);
+      if (ns.left !== null) pages.push(ns.left);
+      if (ns.right !== null) pages.push(ns.right);
+    }
+    const uniq = [...new Set(pages)].filter((p) => p >= 0 && p < total);
+    if (uniq.length === 0) return;
+    void (async () => {
+      try {
+        await ensure(uniq);
+        await decodeImages(
+          uniq,
+          uniq.map((p) => cacheRef.current.get(p)),
+        );
+      } catch {
+        // Bỏ qua — giữ slot nền trắng giấy.
+      }
+    })();
+  }, [cur, curSides.left, curSides.right, nextSpread, twoPage, rtl, total, ensure, decodeImages]);
 
   const retryStateRef = useRef({ cur: -1, count: 0 });
   useEffect(() => {
@@ -692,55 +835,17 @@ export default function Reader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur, isTextBook, highlights]);
 
-  // decodeImages phải khai báo trước jumpTo (jumpTo dùng nó).
-  const decodeImages = useCallback(async (indices: number[], pages: (ReaderPage | undefined)[]) => {
-    await Promise.all(
-      pages.map(async (p, k) => {
-        if (!p?.isImage) return;
-        const idx = indices[k]!;
-        if (decodedRef.current.has(idx) && warmImagesRef.current.has(p.content)) return;
-        try {
-          const img = new Image();
-          img.decoding = "async";
-          img.src = p.content;
-          await img.decode();
-          decodedRef.current.add(idx);
-          warmImagesRef.current.add(p.content, img);
-          noteAspect(idx, img.naturalWidth, img.naturalHeight);
-        } catch {
-          // Nếu URL protocol lỗi và trang có fallback (cbz_page), nạp luôn
-          // fallback vào cache + warm bitmap để lúc lật không bị nháy đen/trống.
-          if (p.fallback) {
-            try {
-              const dataUrl = await p.fallback();
-              if (dataUrl) {
-                const upgraded: ReaderPage = { ...p, content: dataUrl, fallback: undefined };
-                cacheRef.current.set(idx, upgraded);
-                const img2 = new Image();
-                img2.decoding = "async";
-                img2.src = dataUrl;
-                await img2.decode();
-                decodedRef.current.add(idx);
-                warmImagesRef.current.add(dataUrl, img2);
-                noteAspect(idx, img2.naturalWidth, img2.naturalHeight);
-              }
-            } catch {
-              // Bỏ qua — trình duyệt sẽ tự thử lại khi hiển thị.
-            }
-          }
-        }
-      }),
-    );
-  }, [noteAspect]);
-
-  // LOOKAHEAD chủ động (50ms sau khi yên): nạp + giải mã trước 2 spread tới
-  // + 1 spread lui để mọi cú lật (kể cả lật nhanh liên tiếp) đều có bitmap
-  // giải mã sẵn trong WarmImageCache(24), không tốn công giải mã giữa cú lật.
+  // LOOKAHEAD chủ động (50ms sau khi yên): nạp + giải mã trước spread hiện tại
+  // + 2 spread tới + 1 spread lui (cả trang ảnh thuần lẫn ảnh trong HTML MOBI/EPUB)
+  // vào WarmImageCache(24), không bao giờ đợi decode giữa cú lật.
   useEffect(() => {
     const t = window.setTimeout(() => {
       if (busyRef.current) return;
       const baseAhead = lookaheadPages(cur, twoPage, rtl, total);
-      const extra: number[] = [...baseAhead];
+      const extra: number[] = [];
+      if (curSides.left !== null) extra.push(curSides.left);
+      if (curSides.right !== null) extra.push(curSides.right);
+      extra.push(...baseAhead);
       const next1 = nextSpreadStart(cur, 1, twoPage, rtl, total);
       const next2 = next1 !== null ? nextSpreadStart(next1, 1, twoPage, rtl, total) : null;
       if (next2 !== null) {
@@ -763,7 +868,7 @@ export default function Reader({
       })();
     }, 50);
     return () => window.clearTimeout(t);
-  }, [cur, nextSpread, total, twoPage, rtl, ensure, decodeImages]);
+  }, [cur, curSides.left, curSides.right, nextSpread, total, twoPage, rtl, ensure, decodeImages]);
 
   // v0.3.9: chờ 1 promise nhưng tối đa `ms` — quá hạn thì tiếp tục với
   // trang placeholder thay vì treo mãi (vd Rust invoke treo, img.decode
@@ -1479,7 +1584,11 @@ export default function Reader({
       }
       else if (e.key === "t" || e.key === "T") toggleTtsRef.current();
       else if (e.key === "Escape") {
-        if (sheet !== null) setSheet(null);
+        if (directionPromptOpen) {
+          directionPromptAskedRef.current = true;
+          setDirectionPromptOpen(false);
+          persistSettingsNow({ rtl });
+        } else if (sheet !== null) setSheet(null);
         else if (immersive) void exitImmersive();
         else if (pendingSelection) setPendingSelection(null);
         else onClose();
@@ -1495,7 +1604,7 @@ export default function Reader({
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startFlip, rtl, sheet, immersive, pendingSelection, toggleBookmark, openSheet]);
+  }, [startFlip, rtl, sheet, directionPromptOpen, immersive, pendingSelection, toggleBookmark, openSheet, persistSettingsNow]);
 
   const toggleImmersive = () => {
     if (immersive) void exitImmersive();
@@ -1508,11 +1617,17 @@ export default function Reader({
     setSpread(spreadStartForPage(cur, next, rtl, total));
   };
 
-  const toggleRtl = () => {
-    // Đổi chiều đọc của cuốn này (nhớ theo từng cuốn, lưu vào settings).
-    setRtl((v) => !v);
-    setSpread((s) => spreadStartForPage(s, twoPage, !rtl, total));
-  };
+  const applyRtlDirection = useCallback(
+    (nextRtl: boolean) => {
+      directionPromptAskedRef.current = true;
+      setDirectionPromptOpen(false);
+      cancelFlip();
+      setRtl(nextRtl);
+      setSpread((s) => spreadStartForPage(s, twoPage, nextRtl, total));
+      persistSettingsNow({ rtl: nextRtl });
+    },
+    [cancelFlip, twoPage, total, persistSettingsNow],
+  );
 
   // ---- Kéo chuột: zoom vượt vừa trang thì rê trang, không thì lật ----
   /** Chuột (client px) → tọa độ spread (layout px, chưa scale) — để
@@ -1548,7 +1663,9 @@ export default function Reader({
       return;
     }
     const slotPage = slot === "left" ? curLeft : curRight;
-    const isImage = slotPage ? slotPage.isImage : false;
+    const isImage = slotPage
+      ? slotPage.isImage || isFullPageImageHtml(slotPage.content)
+      : false;
     // Ở bìa lẻ Manga RTL (cur === 0, bên trái trống, chỉ có bìa bên phải),
     // bấm/kéo vào bìa phải sẽ mở sách tiến vào trang 1 thay vì lùi vô hiệu.
     const effDir: 1 | -1 =
@@ -1890,6 +2007,7 @@ export default function Reader({
             });
         }
       : undefined;
+    const fullImgHtml = !p.isImage && isFullPageImageHtml(p.content);
     return (
       <div key={pageIndex} className="page-face" style={mirrored ? { transform: "scaleX(-1)" } : undefined}>
         {p.isImage ? (
@@ -1907,11 +2025,11 @@ export default function Reader({
         ) : (
           <>
             <div
-              className={`epub-page${forLeaf ? " leaf-copy" : ""}`}
+              className={`epub-page${fullImgHtml ? " epub-img-page" : ""}${forLeaf ? " leaf-copy" : ""}`}
               data-page={forLeaf ? undefined : pageIndex}
               dangerouslySetInnerHTML={{ __html: p.content }}
             />
-            <div className="page-num">Trang {pageIndex + 1}</div>
+            {!fullImgHtml && <div className="page-num">Trang {pageIndex + 1}</div>}
           </>
         )}
       </div>
@@ -1974,9 +2092,19 @@ export default function Reader({
                 : ""}{" "}
               / {total}
               {bookmarkedHere ? " · ★" : ""}
-              {isComic && rtl ? " · RTL" : ""}
             </div>
           </div>
+          {rtl && (
+            <button
+              type="button"
+              className="rtl-badge"
+              onClick={() => openSheet("menu")}
+              title="Đang bật chế độ Manga Nhật (Phải → Trái) — bấm để đổi chiều đọc"
+              aria-label="Chế độ đọc Phải sang Trái (RTL)"
+            >
+              RTL
+            </button>
+          )}
           <button
             className={`rbtn${bookmarkedHere ? " on" : ""}`}
             onClick={() => void toggleBookmark()}
@@ -2085,26 +2213,87 @@ export default function Reader({
       )}
 
       <div className="reader-body">
-        {/* Vùng bấm lật ở 2 mép (thiết kế): dải hẹp ngoài spread, không che
-            vùng kéo lật giữa trang. Trái = lùi, phải = tới (RTL đảo lại). */}
+        {/* Vùng bấm lật hẹp 32px ở 2 mép: không nền khi hover, chỉ hiện mũi tên
+            mảnh ~17px mờ 0.45. Trái = lùi, phải = tới (RTL đảo cả chiều lẫn disabled). */}
         <button
+          type="button"
           className="nav-zone left"
           onClick={() => startFlip(rtl ? 1 : -1)}
-          disabled={cur <= 0}
-          aria-label="Trang trước"
+          disabled={rtl ? nextSpread === null : prevSpread === null}
+          aria-label={rtl ? "Trang sau" : "Trang trước"}
         >
-          ‹
+          <svg
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
         </button>
         <button
+          type="button"
           className="nav-zone right"
           onClick={() => startFlip(rtl ? -1 : 1)}
-          disabled={nextSpread === null}
-          aria-label="Trang sau"
+          disabled={rtl ? prevSpread === null : nextSpread === null}
+          aria-label={rtl ? "Trang trước" : "Trang sau"}
         >
-          ›
+          <svg
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
         </button>
+        {/* Hỏi chiều đọc đúng 1 lần khi mở truyện ảnh / manga MOBI-EPUB chưa có chiều đã lưu */}
+        {directionPromptOpen && (
+          <div className="dir-prompt" role="dialog" aria-label="Chọn chiều đọc">
+            <div className="dir-prompt-head">
+              <strong>Chọn chiều đọc cho cuốn này</strong>
+              <button
+                type="button"
+                className="dir-prompt-close"
+                aria-label="Đóng"
+                onClick={() => applyRtlDirection(rtl)}
+              >
+                ✕
+              </button>
+            </div>
+            <p>
+              App sẽ nhớ lựa chọn riêng cho cuốn sách này (có thể đổi lại bất cứ lúc nào trong menu ⋯).
+            </p>
+            <div className="dir-prompt-actions">
+              <button
+                type="button"
+                className={!rtl ? "primary" : ""}
+                onClick={() => applyRtlDirection(false)}
+              >
+                Trái → Phải
+              </button>
+              <button
+                type="button"
+                className={rtl ? "primary" : ""}
+                onClick={() => applyRtlDirection(true)}
+              >
+                Phải → Trái · Manga Nhật
+              </button>
+            </div>
+          </div>
+        )}
         {/* Tag truyện tranh theo thiết kế: "Trang 98 / 214 · RTL". */}
-        {isComic && (
+        {showDirectionChoice && (
           <div className="mtag">
             Trang {cur + 1} / {total}
             {rtl ? " · RTL" : ""}
@@ -2237,6 +2426,7 @@ export default function Reader({
             onOpenSheet={(s) => setSheet(s)}
             bookInfo={bookInfo}
             isComic={isComic}
+            showDirectionChoice={showDirectionChoice}
             isTextBook={isTextBook}
             immersive={immersive}
             onToggleImmersive={toggleImmersive}
@@ -2246,7 +2436,7 @@ export default function Reader({
             }}
             rtl={rtl}
             onSetRtl={(v) => {
-              if (v !== rtl) toggleRtl();
+              applyRtlDirection(v);
             }}
             cropAuto={cropAuto}
             onSetCropAuto={(v) => {

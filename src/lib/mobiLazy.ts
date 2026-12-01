@@ -86,7 +86,10 @@ async function readRegion(
   return out;
 }
 
-/** Đổi placeholder `<img data-mobi-rec="N" />` thành URL nhị phân `mio-page://mobi/...` */
+/** Đổi placeholder `<img data-mobi-rec="N" />` thành URL nhị phân `mio-page://mobi/...`
+ *  Dùng `decoding="sync"` (không dùng `loading="lazy" decoding="async"`) để ảnh đã
+ *  pre-decode trong WarmImageCache(24) vẽ ngay ở khung hình đầu của cú lật, không
+ *  nháy đen hay hiện dở nửa tấm. */
 function replaceImagePlaceholders(
   pageHtml: string,
   imageUrl: (recIdx: number) => string | null,
@@ -94,7 +97,7 @@ function replaceImagePlaceholders(
   if (pageHtml.indexOf("data-mobi-rec") < 0) return pageHtml;
   return pageHtml.replace(/<img data-mobi-rec="(\d+)" \/>/g, (_m, n) => {
     const url = imageUrl(parseInt(n, 10));
-    return url ? `<img src="${url}" loading="lazy" decoding="async" />` : "";
+    return url ? `<img src="${url}" decoding="sync" draggable="false" />` : "";
   });
 }
 

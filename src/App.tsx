@@ -373,7 +373,7 @@ export default function App() {
           chapterCache.set(i, page);
           return page;
         };
-        const firstIndices = [startPage, startPage + 1].filter(
+        const firstIndices = [startPage, startPage + 1, startPage + 2].filter(
           (i) => i >= 0 && i < total,
         );
         const first = await Promise.all(firstIndices.map(load));
@@ -465,7 +465,7 @@ export default function App() {
         const book = await openMobiLazy(meta.path, meta.size, meta.name);
         const total = book.total;
         const load = async (i: number): Promise<ReaderPage> => book.loadPage(i);
-        const firstIndices = [startPage, startPage + 1].filter(
+        const firstIndices = [startPage, startPage + 1, startPage + 2].filter(
           (i) => i >= 0 && i < total,
         );
         const first = await Promise.all(firstIndices.map(load));

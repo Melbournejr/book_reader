@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -29,6 +31,13 @@ import {
   curlRadiusAt,
 } from "../src/lib/curlGeometry";
 import { CurlLeaf, CURL_LEAF_MAX_STRIPS } from "../src/components/CurlLeaf";
+import { MenuSheet } from "../src/components/ReaderSheets";
+import {
+  extractPageImageUrls,
+  isFullPageImageHtml,
+  isImageBookPages,
+  shouldAskReadingDirection,
+} from "../src/lib/pageImages";
 import {
   computeSpreadLayout,
   curlAnchors,
@@ -563,6 +572,8 @@ async function runAllTests() {
       assert.equal(book.title, "Conde Koma Tập 1 (412MB)");
       assert.ok(book.total > 50);
       assert.ok(p0.content.includes("mio-page://mobi/Conde_koma_1.mobi/"));
+      assert.ok(p0.content.includes('decoding="sync"'), "MOBI images must decode sync once pre-warmed");
+      assert.ok(!p0.content.includes('loading="lazy"'), "MOBI images must not defer decode with loading=lazy");
       assert.ok(!p0.content.includes("base64,"), "MOBI images must use mio-page://mobi/..., not base64");
       const srcMatch = /<img src="([^"]+)"/.exec(p0.content);
       assert.ok(srcMatch !== null);
@@ -602,7 +613,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.14");
+    assert.equal(APP_VERSION, "0.3.15");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -816,6 +827,115 @@ async function runAllTests() {
       "http://localhost:8080/opds",
     );
     assert.equal(opds.entries[0]?.acquisitions[0]?.url, "http://localhost:8080/dl/a.epub");
+  });
+
+  // =========================================================================
+  // 6. MOBI/EPUB IMAGE PRE-DECODE, MANGA RTL UI & STRICT CONFIG CHECKS (v0.3.15)
+  // =========================================================================
+  check("extractPageImageUrls & full-page-image MOBI/EPUB detection distinguish manga from novels", () => {
+    const mobiMangaPages = [
+      { isImage: false, content: '<p><img src="mio-page://mobi/Battle.mobi/1000-40000" decoding="sync" /></p>' },
+      { isImage: false, content: '<div><img src="mio-page://mobi/Battle.mobi/41000-42000" decoding="sync" /></div>' },
+      { isImage: false, content: '<p><img src="mio-page://mobi/Battle.mobi/83000-39000" decoding="sync" /></p>' },
+    ];
+    assert.deepEqual(extractPageImageUrls(mobiMangaPages[0]), [
+      "mio-page://mobi/Battle.mobi/1000-40000",
+    ]);
+    assert.equal(isFullPageImageHtml(mobiMangaPages[0]!.content), true);
+    assert.equal(isImageBookPages("mobi", mobiMangaPages), true);
+    assert.equal(shouldAskReadingDirection("mobi", mobiMangaPages, undefined), true);
+    assert.equal(shouldAskReadingDirection("mobi", mobiMangaPages, true), false);
+    assert.equal(shouldAskReadingDirection("mobi", mobiMangaPages, false), false);
+
+    // Novel with 1 cover image + prose chapters must NOT trigger manga direction prompt
+    const novelPages = [
+      { isImage: false, content: '<div><svg><image xlink:href="mio-page://epub/Novel.epub/cover.jpg"/></svg></div>' },
+      { isImage: false, content: "<p>Chương 1. Đây là một chương tiểu thuyết thuần chữ rất dài với nhiều câu văn miêu tả bối cảnh.</p>" },
+      { isImage: false, content: "<p>Chương 2. Nhân vật chính bước vào khu rừng tối và bắt đầu cuộc hành trình dài.</p>" },
+    ];
+    assert.deepEqual(extractPageImageUrls(novelPages[0]), [
+      "mio-page://epub/Novel.epub/cover.jpg",
+    ]);
+    assert.equal(isImageBookPages("epub", novelPages), false);
+    assert.equal(shouldAskReadingDirection("epub", novelPages, undefined), false);
+
+    // CBZ/CBR always supports manga RTL
+    assert.equal(isImageBookPages("cbz", []), true);
+    assert.equal(shouldAskReadingDirection("cbz", [], undefined), true);
+  });
+
+  check("MenuSheet renders reading-direction segmented control at TOP for comics & image MOBI", () => {
+    const noop = () => {};
+    const baseProps = {
+      title: "Tùy chọn đọc",
+      onClose: noop,
+      onOpenSheet: noop,
+      bookInfo: "MOBI · 80 MB",
+      isComic: false,
+      showDirectionChoice: true,
+      isTextBook: true,
+      immersive: false,
+      onToggleImmersive: noop,
+      twoPage: true,
+      onSetTwoPage: noop,
+      rtl: true,
+      onSetRtl: noop,
+      cropAuto: false,
+      onSetCropAuto: noop,
+      crop: { top: 0, right: 0, bottom: 0, left: 0 },
+      onCropChange: noop,
+      onCropAutoDetect: noop,
+      onCropClear: noop,
+      cropBusy: false,
+      cropMsg: "",
+      zoomLabel: "Vừa trang · 100%",
+      fit: "page" as const,
+      onSetFit: noop,
+      zoomPct: 100,
+      onZoomIn: noop,
+      onZoomOut: noop,
+      onZoomReset: noop,
+      bookmarked: false,
+      onToggleBookmark: noop,
+      fontLabel: "Noto Serif · Sáng",
+      ttsPlaying: false,
+      ttsSupported: false,
+      onToggleTts: noop,
+      voices: [],
+      voiceUri: "",
+      onVoice: noop,
+      rate: 1,
+      onRate: noop,
+      onDictHint: noop,
+      onOpenStats: noop,
+      onShowInfo: noop,
+    };
+    const mangaHtml = renderToStaticMarkup(React.createElement(MenuSheet, baseProps));
+    const idxDir = mangaHtml.indexOf("Phải → Trái · Manga Nhật");
+    const idxDoc = mangaHtml.indexOf(">Đọc<");
+    assert.ok(mangaHtml.includes("Trái → Phải"));
+    assert.ok(idxDir > 0 && idxDoc > 0 && idxDir < idxDoc, "Direction segmented control must be at TOP of menu");
+
+    const novelHtml = renderToStaticMarkup(
+      React.createElement(MenuSheet, { ...baseProps, showDirectionChoice: false }),
+    );
+    assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
+  });
+
+  check("Strict JSON tauri.conf.json, version sync 0.3.15 & nav-zone hover CSS specificity", () => {
+    const root = process.cwd();
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
+    const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
+    const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
+    assert.equal(pkg.version, "0.3.15");
+    assert.equal(tauriCfg.version, "0.3.15");
+    assert.equal(APP_VERSION, "0.3.15");
+    assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
+    assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
+
+    const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
+    assert.ok(css.includes("button.nav-zone:hover:not(:disabled)"));
+    assert.ok(css.includes("width: 32px;"));
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
