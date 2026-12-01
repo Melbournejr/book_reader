@@ -1,7 +1,7 @@
 import type { SearchResult } from "../types";
 import type { ReaderPage } from "../components/Reader";
 import { api } from "./api";
-import { b64ToBytes, bytesToB64, sniffImageMime } from "./files";
+import { b64ToBytes } from "./files";
 import {
   decodeText,
   mobiBodyHtml,
@@ -16,19 +16,16 @@ import { pageUrl } from "./pageUrl";
 import { searchTextPages, stripHtml } from "./search";
 
 /**
- * Mở MOBI/AZW3 LƯỜI — theo mô hình trình xem video: chỉ đọc bảng chỉ mục
- * + vùng text cần thiết, không bao giờ đọc/giải mã toàn bộ 400MB ảnh lúc mở.
- *
- * Hai tầng tối ưu để MỌI file MOBI 400MB+ đều mở dưới 0.2s (< 2s mục tiêu):
- *   1. Vùng text nén ≤ 8MB (99.9% tiểu thuyết, sách tranh, manga 400MB):
- *      gộp đọc đầu file 64KB, đọc song song vùng text, giải nén LZ77 với
- *      buffer 4KB cố định, chia trang tuyến tính O(n). Ảnh nhúng chỉ tải
- *      khi trang đó thực sự hiển thị (qua `mio-page` nhị phân trong Tauri
- *      hoặc `read_range` LRU khi chạy độc lập/test).
- *   2. Vùng text nén > 8MB (bách khoa/tuyển tập thuần chữ khổng lồ hàng
- *      chục–trăm MB chữ): chỉ kiểm tra record chữ đầu tiên lúc mở, chia
- *      cửa sổ 2 text record (~8KB) mỗi trang và giải nén lười từng trang
- *      khi đọc tới.
+ * Mở MOBI/AZW3 LƯỜI — chỉ đọc bảng chỉ mục + vùng text cần thiết, không đọc
+ * hay mã hóa base64 toàn bộ ảnh lúc mở:
+ *   1. Vùng text nén ≤ 8MB (tiểu thuyết, sách tranh, manga lớn): gộp đọc đầu
+ *      file 64KB, đọc song song vùng text, giải nén LZ77 với buffer 4KB cố định,
+ *      chia trang tuyến tính O(n). Ảnh nhúng đi qua URL nhị phân `mio-page://mobi/...`
+ *      (ánh xạ `http://mio-page.localhost/mobi/...` trên Windows WebView2), chỉ nạp
+ *      khi trang đó thực sự hiển thị.
+ *   2. Vùng text nén > 8MB (tuyển tập thuần chữ khổng lồ): chỉ kiểm tra record
+ *      chữ đầu tiên lúc mở, chia cửa sổ 2 text record (~8KB) mỗi trang và giải
+ *      nén lười từng trang khi đọc tới.
  */
 
 export type MobiRangeReader = (
@@ -55,13 +52,6 @@ export interface MobiLazyBook {
 /** Ngưỡng chuyển sang giải nén chữ theo cửa sổ trang (8 MB chữ nén ≈ 16–20 MB HTML). */
 const STREAMING_TEXT_THRESHOLD = 8 * 1024 * 1024;
 const RECS_PER_STREAM_PAGE = 2;
-
-function hasTauriProtocol(): boolean {
-  const g = globalThis as unknown as {
-    __TAURI_INTERNALS__?: { convertFileSrc?: unknown };
-  };
-  return typeof g.__TAURI_INTERNALS__?.convertFileSrc === "function";
-}
 
 /** Đọc 1 vùng byte theo các đoạn 4MB (tối đa 4 đoạn song song để giảm độ trễ IPC). */
 async function readRegion(
@@ -96,13 +86,16 @@ async function readRegion(
   return out;
 }
 
-function extractImageRecs(html: string): number[] {
-  if (html.indexOf("data-mobi-rec") < 0) return [];
-  const recs: number[] = [];
-  const re = /data-mobi-rec="(\d+)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html)) !== null) recs.push(parseInt(m[1]!, 10));
-  return recs;
+/** Đổi placeholder `<img data-mobi-rec="N" />` thành URL nhị phân `mio-page://mobi/...` */
+function replaceImagePlaceholders(
+  pageHtml: string,
+  imageUrl: (recIdx: number) => string | null,
+): string {
+  if (pageHtml.indexOf("data-mobi-rec") < 0) return pageHtml;
+  return pageHtml.replace(/<img data-mobi-rec="(\d+)" \/>/g, (_m, n) => {
+    const url = imageUrl(parseInt(n, 10));
+    return url ? `<img src="${url}" loading="lazy" decoding="async" />` : "";
+  });
 }
 
 export async function openMobiLazy(
@@ -163,46 +156,15 @@ export async function openMobiLazy(
   const nText = Math.min(textRecCount, nRec - 1);
   if (nText < 1) throw new Error("MOBI_KF8");
 
-  const useNativeProtocol = read === api.readRange && hasTauriProtocol();
-
-  // Cache ảnh nhỏ (LRU, tối đa 24 ảnh): chỉ giữ ảnh các trang gần đây.
-  const imgCache = new Map<number, string>();
-  const imageUrl = async (recIdx: number): Promise<string | null> => {
+  // Ảnh nhúng đi thẳng qua custom protocol nhị phân mio-page://mobi/<path>/<offset>-<length>
+  // (hoặc http://mio-page.localhost/mobi/... trên Windows WebView2) — không bao giờ tạo chuỗi base64.
+  const imageUrl = (recIdx: number): string | null => {
     const pdbIdx = resolveMobiImageRecord(recIdx, firstImageIndex, nRec);
     if (pdbIdx < 0 || pdbIdx >= nRec) return null;
     const recOff = offsets[pdbIdx]!;
     const recLen = offsets[pdbIdx + 1]! - recOff;
     if (recLen <= 0 || recOff >= size) return null;
-
-    if (useNativeProtocol) {
-      return pageUrl("mobi", path, `${recOff}-${recLen}`);
-    }
-
-    const hit = imgCache.get(pdbIdx);
-    if (hit !== undefined) {
-      imgCache.delete(pdbIdx);
-      imgCache.set(pdbIdx, hit);
-      return hit;
-    }
-    const bytes = await readBytes(recOff, recLen);
-    if (bytes.length === 0) return null;
-    const url = `data:${sniffImageMime(bytes)};base64,${bytesToB64(bytes)}`;
-    imgCache.set(pdbIdx, url);
-    if (imgCache.size > 24) {
-      const first = imgCache.keys().next().value;
-      if (first !== undefined) imgCache.delete(first);
-    }
-    return url;
-  };
-
-  const resolvePageImages = async (pageHtml: string, recs: number[]): Promise<string> => {
-    if (recs.length === 0) return pageHtml;
-    const urls = await Promise.all(recs.map((r) => imageUrl(r)));
-    let k = 0;
-    return pageHtml.replace(/<img data-mobi-rec="\d+" \/>/g, () => {
-      const url = urls[k++];
-      return url ? `<img src="${url}" loading="lazy" decoding="async" />` : "";
-    });
+    return pageUrl("mobi", path, `${recOff}-${recLen}`);
   };
 
   const textStart = offsets[1]!;
@@ -269,8 +231,7 @@ export async function openMobiLazy(
       loadPage: async (i: number): Promise<ReaderPage> => {
         if (i < 0 || i >= totalPages) throw new Error("Trang không tồn tại");
         const rawHtml = await getRawPageHtml(i);
-        const recs = extractImageRecs(rawHtml);
-        const content = await resolvePageImages(rawHtml, recs);
+        const content = replaceImagePlaceholders(rawHtml, imageUrl);
         return { content, isImage: false, label: `Trang ${i + 1}` };
       },
       search: async (query, onProgress) => {
@@ -355,13 +316,12 @@ export async function openMobiLazy(
   );
   const pageHtmls = splitPages(body);
   if (pageHtmls.length === 0) throw new Error("MOBI_KF8");
-  const pageImages: number[][] = pageHtmls.map(extractImageRecs);
   const bytesReadAtOpen = bytesRead;
 
   const loadPage = async (i: number): Promise<ReaderPage> => {
     const pageHtml = pageHtmls[i];
     if (pageHtml === undefined) throw new Error("Trang không tồn tại");
-    const content = await resolvePageImages(pageHtml, pageImages[i] ?? []);
+    const content = replaceImagePlaceholders(pageHtml, imageUrl);
     return { content, isImage: false, label: `Trang ${i + 1}` };
   };
 

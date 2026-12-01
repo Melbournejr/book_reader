@@ -2,7 +2,8 @@
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: mio-page: http://mio-page.localhost https://mio-page.localhost; connect-src 'self' https: http: wss: mio-page: http://mio-page.localhost https://mio-page.localhost; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com"
+      // connect-src keeps https: for OPDS user feeds, dictionary, and the update check.
+      "csp": "default-src 'self'; img-src 'self' data: blob: mio-page: http://mio-page.localhost https://mio-page.localhost; connect-src 'self' https: mio-page: http://mio-page.localhost https://mio-page.localhost; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com"
     },
     "windows": [
       {
@@ -39,5 +40,5 @@
   },
   "identifier": "vn.thien.doc-sach",
   "productName": "Mio Reader",
-  "version": "0.3.13"
+  "version": "0.3.14"
 }

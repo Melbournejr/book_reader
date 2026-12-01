@@ -458,19 +458,12 @@ export default function App() {
           format: "pdf",
         });
       } else if (meta.format === "mobi") {
-        // v0.3.9: MOBI nạp lười — chỉ đọc header + bảng offsets + vùng
-        // text (vài MB) rồi chia trang; ảnh nhúng chỉ chuyển base64
-        // khi trang đó được render. Trước đây đọc CẢ file (412MB) +
-        // giải nén TẤT CẢ record + chuyển MỌI ảnh sang base64 TRƯỚC
-        // khi mở reader nên cả app đơ ở toast "Đang mở...". Số trang
-        // có thể lệch nhẹ so với bản cũ (ảnh không còn ăn vào ngân
-        // sách 6000 ký tự của trang — trang chứa nhiều chữ hơn, tổng
-        // số trang ít hơn; vị trí đọc đã lưu có thể lệch vài trang).
+        // MOBI nạp lười: chỉ đọc header + bảng offsets + vùng text cần thiết
+        // rồi chia trang; ảnh nhúng đi thẳng qua protocol nhị phân mio-page://mobi/...
+        // (không tạo chuỗi base64).
         const { openMobiLazy } = await import("./lib/mobiLazy");
         const book = await openMobiLazy(meta.path, meta.size, meta.name);
         const total = book.total;
-        // loadPage của sách lười đã trả ReaderPage (HTML + ảnh của
-        // đúng trang đó đã chuyển base64, cache LRU 16 ảnh).
         const load = async (i: number): Promise<ReaderPage> => book.loadPage(i);
         const firstIndices = [startPage, startPage + 1].filter(
           (i) => i >= 0 && i < total,

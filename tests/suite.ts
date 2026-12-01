@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { performance } from "node:perf_hooks";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -70,6 +69,7 @@ import { computeStreak, dayNumber, formatDuration, weekdayLabel, weekDeltaPct, w
 import { findLoose, splitSentences } from "../src/lib/tts";
 import { parseDictionaryJson, wiktionaryUrl } from "../src/lib/dictionary";
 import { guessExt, isBookLink, parseOpdsJson, sanitizeFilename } from "../src/lib/opds";
+import { APP_VERSION } from "../src/lib/update";
 
 let passed = 0;
 function check(_name: string, fn: () => void) {
@@ -542,78 +542,101 @@ async function runAllTests() {
   });
 
   // =========================================================================
-  // 4. 400MB MOBI BENCHMARK (< 2 SECONDS) + REAL MOBI SPEC + LEGACY FIXTURES
+  // 4. LAZY MOBI LOADER (<2 MB AT OPEN ON SYNTHETIC FIXTURE) + MOBI SPEC
   // =========================================================================
-  await checkAsync("Open 412MB Illustrated MOBI in well under 2 seconds (<2000ms)", async () => {
-    const mobi = createVirtualMobi({
-      textRecordCount: 800,
-      targetFileSize: 412 * 1024 * 1024,
-      useDivsOnly: true,
-    });
-    assert.ok(mobi.totalSize > 400 * 1024 * 1024);
+  await checkAsync(
+    "lazy loader requests <2 MB at open on a synthetic fixture; real-file timing unverified",
+    async () => {
+      // Synthetic in-memory fixture (~1.2 MB compressed text + 64 KB repeated image block,
+      // no disk I/O and no WebView render — tests byte-budget and mio-page://mobi routing only).
+      const mobi = createVirtualMobi({
+        textRecordCount: 400,
+        targetFileSize: 412 * 1024 * 1024,
+        useDivsOnly: true,
+      });
+      assert.ok(mobi.totalSize > 400 * 1024 * 1024);
 
-    const t0 = performance.now();
-    const book = await openMobiLazy("Conde_koma_1.mobi", mobi.totalSize, "Fallback", mobi.readRange);
-    const p0 = await book.loadPage(0);
-    const p1 = await book.loadPage(1);
-    const elapsedMs = performance.now() - t0;
+      const book = await openMobiLazy("Conde_koma_1.mobi", mobi.totalSize, "Fallback", mobi.readRange);
+      const p0 = await book.loadPage(0);
+      const p1 = await book.loadPage(1);
 
-    assert.equal(book.title, "Conde Koma Tập 1 (412MB)");
-    assert.ok(book.total > 100);
-    assert.ok(p0.content.includes("data:image/jpeg;base64,"));
-    assert.ok(p1.content.length > 100);
-    assert.ok(book.bytesReadAtOpen < 10 * 1024 * 1024, "Lazy open must only read index + text");
-    assert.ok(elapsedMs < 2000, `412MB MOBI took ${elapsedMs.toFixed(1)}ms (> 2000ms limit!)`);
-    console.log(`  ✓ 412MB Illustrated MOBI opened + rendered spread in ${elapsedMs.toFixed(1)}ms`);
-  });
+      assert.equal(book.title, "Conde Koma Tập 1 (412MB)");
+      assert.ok(book.total > 50);
+      assert.ok(p0.content.includes("mio-page://mobi/Conde_koma_1.mobi/"));
+      assert.ok(!p0.content.includes("base64,"), "MOBI images must use mio-page://mobi/..., not base64");
+      const srcMatch = /<img src="([^"]+)"/.exec(p0.content);
+      assert.ok(srcMatch !== null);
+      const parsedUrl = parsePageUrl(srcMatch[1]!);
+      assert.equal(parsedUrl?.kind, "mobi");
+      assert.equal(parsedUrl?.path, "Conde_koma_1.mobi");
+      assert.ok(/^\d+-65536$/.test(parsedUrl?.resource ?? ""));
+      assert.ok(p1.content.length > 100);
+      assert.ok(
+        book.bytesReadAtOpen < 2 * 1024 * 1024,
+        `Expected <2 MB at open, got ${book.bytesReadAtOpen} bytes`,
+      );
 
-  await checkAsync("Open 412MB Massive-Text Omnibus MOBI (40,000 text records) in < 2 seconds", async () => {
-    const mobi = createVirtualMobi({
-      textRecordCount: 40000,
-      targetFileSize: 412 * 1024 * 1024,
-    });
-    const t0 = performance.now();
-    const book = await openMobiLazy("Omnibus_412MB.mobi", mobi.totalSize, "Fallback", mobi.readRange);
-    const p0 = await book.loadPage(0);
-    const pMid = await book.loadPage(10000);
-    const elapsedMs = performance.now() - t0;
+      // Tier-2 streaming window path (>8 MB compressed text): still <2 MB read at open.
+      const omnibus = createVirtualMobi({
+        textRecordCount: 40000,
+        targetFileSize: 412 * 1024 * 1024,
+      });
+      const omniBook = await openMobiLazy(
+        "Omnibus_412MB.mobi",
+        omnibus.totalSize,
+        "Fallback",
+        omnibus.readRange,
+      );
+      const omniP0 = await omniBook.loadPage(0);
+      const omniMid = await omniBook.loadPage(10000);
+      assert.equal(omniBook.total, 20000);
+      assert.ok(omniP0.content.includes("Đây là một đoạn văn dài"));
+      assert.ok(omniMid.content.includes("mio-page://mobi/Omnibus_412MB.mobi/"));
+      assert.ok(!omniMid.content.includes("base64,"));
+      assert.ok(omniBook.bytesReadAtOpen < 2 * 1024 * 1024);
 
-    assert.equal(book.total, 20000);
-    assert.ok(p0.content.includes("Đây là một đoạn văn dài"));
-    assert.ok(pMid.content.includes("data:image/jpeg;base64,"));
-    assert.ok(book.bytesReadAtOpen < 2 * 1024 * 1024);
-    assert.ok(elapsedMs < 2000, `412MB Omnibus MOBI took ${elapsedMs.toFixed(1)}ms`);
-    console.log(`  ✓ 412MB Massive-Text MOBI (20,000 pages) opened in ${elapsedMs.toFixed(1)}ms`);
-  });
+      console.log(
+        `  ✓ lazy loader requests <2 MB at open on a synthetic fixture (${(book.bytesReadAtOpen / (1024 * 1024)).toFixed(2)} MB / ${(omniBook.bytesReadAtOpen / (1024 * 1024)).toFixed(2)} MB); real-file timing unverified`,
+      );
+    },
+  );
 
-  check("MOBI PalmDOC LZ77, extraFlags trailing bytes, legacy fixture & error codes", () => {
+  check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
+    assert.equal(APP_VERSION, "0.3.14");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
 
-    // Full in-memory parseMobi on a synthetic 2-record MOBI buffer
-    const smallRec = makePalmDocRecord("<p>Trang thử nghiệm parseMobi</p>");
-    const r0 = new Uint8Array(32);
+    // Full in-memory parseMobi routes <img recindex="1"> via mio-page://mobi/... (no base64)
+    const htmlStr = '<p>Trang thử nghiệm parseMobi <img recindex="1"/></p>';
+    const smallRec = makePalmDocRecord(htmlStr);
+    const r0 = new Uint8Array(128);
     const rv = new DataView(r0.buffer);
     rv.setUint16(0, 2, false);
-    rv.setUint32(4, 34, false);
+    rv.setUint32(4, new TextEncoder().encode(htmlStr).length, false);
     rv.setUint16(8, 1, false);
     rv.setUint16(10, 4096, false);
     r0.set(new TextEncoder().encode("MOBI"), 16);
-    rv.setUint32(20, 16, false);
+    rv.setUint32(20, 112, false);
     rv.setUint32(28, 65001, false);
-    const pdb = new Uint8Array(78 + 16 + r0.length + smallRec.length);
+    rv.setUint32(108, 2, false); // firstImageIndex = record 2
+    const pdbHeadLen = 78 + 3 * 8;
+    const pdb = new Uint8Array(pdbHeadLen + r0.length + smallRec.length + FAKE_JPEG.length);
     pdb.set(new TextEncoder().encode("TestBook"), 0);
     pdb.set(new TextEncoder().encode("BOOKMOBI"), 60);
     const pv = new DataView(pdb.buffer);
-    pv.setUint16(76, 2, false);
-    pv.setUint32(78, 94, false);
-    pv.setUint32(86, 94 + r0.length, false);
-    pdb.set(r0, 94);
-    pdb.set(smallRec, 94 + r0.length);
-    const parsed = parseMobi(pdb, "Fallback");
+    pv.setUint16(76, 3, false);
+    pv.setUint32(78, pdbHeadLen, false);
+    pv.setUint32(86, pdbHeadLen + r0.length, false);
+    pv.setUint32(94, pdbHeadLen + r0.length + smallRec.length, false);
+    pdb.set(r0, pdbHeadLen);
+    pdb.set(smallRec, pdbHeadLen + r0.length);
+    pdb.set(FAKE_JPEG, pdbHeadLen + r0.length + smallRec.length);
+    const parsed = parseMobi(pdb, "Fallback", "E:\\Sách\\Test.mobi");
     assert.equal(parsed.title, "Fallback");
     assert.ok(parsed.pages[0]!.content.includes("Trang thử nghiệm parseMobi"));
+    assert.ok(parsed.pages[0]!.content.includes("mio-page://mobi/E%3A%5CS%C3%A1ch%5CTest.mobi/"));
+    assert.ok(!parsed.pages[0]!.content.includes("base64,"));
 
     assert.equal(resolveMobiImageRecord(1, 50, 100), 50);
     assert.equal(resolveMobiImageRecord(3, 50, 100), 52);

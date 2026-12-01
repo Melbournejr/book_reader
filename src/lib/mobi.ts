@@ -1,5 +1,5 @@
 import type { ReaderPage } from "../components/Reader";
-import { sniffImageMime } from "./files";
+import { pageUrl } from "./pageUrl";
 
 /**
  * Đọc MOBI/AZW3 (không DRM) bằng parser PalmDB/MOBI viết tay, chạy thuần
@@ -389,7 +389,11 @@ export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHead
   };
 }
 
-export function parseMobi(data: Uint8Array, fallbackTitle: string): MobiBook {
+export function parseMobi(
+  data: Uint8Array,
+  fallbackTitle: string,
+  path = fallbackTitle,
+): MobiBook {
   if (data.length < 78) throw new Error("MOBI_KHONG_HOP_LE");
   const offsets = readRecordOffsets(data, data.length);
   const nRec = offsets.length - 1;
@@ -432,20 +436,15 @@ export function parseMobi(data: Uint8Array, fallbackTitle: string): MobiBook {
   const html = decodeText(textBytes, encoding);
   if (!html.trim()) throw new Error("MOBI_KF8");
 
-  // Ảnh nhúng: <img recindex="N"> -> data URL từ record ảnh tương ứng.
+  // Ảnh nhúng: <img recindex="N"> -> URL nhị phân qua custom protocol mio-page://mobi/<path>/<offset>-<length>
+  // (trên Windows WebView2 ánh xạ thành http://mio-page.localhost/mobi/...), không dùng chuỗi base64.
   const imageUrl = (recIdx: number): string | null => {
     const pdbIdx = resolveMobiImageRecord(recIdx, firstImageIndex, nRec);
-    const bytes = rec(pdbIdx);
-    if (bytes.length === 0) return null;
-    let b64 = "";
-    const CHUNK = 0x8000;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      b64 += String.fromCharCode.apply(
-        null,
-        bytes.subarray(i, i + CHUNK) as unknown as number[],
-      );
-    }
-    return `data:${sniffImageMime(bytes)};base64,${btoa(b64)}`;
+    if (pdbIdx < 0 || pdbIdx >= nRec) return null;
+    const a = offsets[pdbIdx]!;
+    const b = Math.min(offsets[pdbIdx + 1]!, data.length);
+    if (b <= a || a >= data.length) return null;
+    return pageUrl("mobi", path, `${a}-${b - a}`);
   };
 
   const body = mobiBodyHtml(html).replace(
