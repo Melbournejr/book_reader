@@ -31,8 +31,10 @@ import {
   curlRadiusAt,
 } from "../src/lib/curlGeometry";
 import { CurlLeaf, CURL_LEAF_MAX_STRIPS } from "../src/components/CurlLeaf";
+import Reader from "../src/components/Reader";
 import { MenuSheet } from "../src/components/ReaderSheets";
 import {
+  extractFullPageImageUrl,
   extractPageImageUrls,
   isFullPageImageHtml,
   isImageBookPages,
@@ -613,7 +615,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.15");
+    assert.equal(APP_VERSION, "0.3.16");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -862,6 +864,90 @@ async function runAllTests() {
     // CBZ/CBR always supports manga RTL
     assert.equal(isImageBookPages("cbz", []), true);
     assert.equal(shouldAskReadingDirection("cbz", [], undefined), true);
+
+    // extractFullPageImageUrl strips all MOBI/EPUB wrappers for single full-page images
+    const kindlegenPage = {
+      isImage: false,
+      content:
+        '<p height="1em" width="0pt">&nbsp;</p><p style="margin:24px;width:50%"><a id="p20"><center><img src="mio-page://mobi/Battle.mobi/1000-40000" decoding="sync" draggable="false" /></center></a></p>',
+    };
+    assert.equal(extractFullPageImageUrl(kindlegenPage), "mio-page://mobi/Battle.mobi/1000-40000");
+    assert.equal(
+      extractFullPageImageUrl(novelPages[0]),
+      "mio-page://epub/Novel.epub/cover.jpg",
+    );
+    assert.equal(extractFullPageImageUrl(novelPages[1]), null);
+  });
+
+  check("Reader SSR renders full-page MOBI manga pages via CBZ .page-img path without HTML wrappers", () => {
+    const noop = () => {};
+    const mangaPages = Array.from({ length: 24 }, (_, i) => ({
+      isImage: false,
+      label: `Trang ${i + 1}`,
+      content: `<p height="1em">&nbsp;</p><div style="margin:24px;width:50%"><a id="p${i}"><img src="mio-page://mobi/Battle.mobi/${1000 + i * 50000}-48000" decoding="sync" draggable="false" /></a></div>`,
+    }));
+    const mangaHtml = renderToStaticMarkup(
+      React.createElement(Reader, {
+        title: "Battle Royale Vol 01",
+        bookId: "local:test-br",
+        format: "mobi",
+        total: mangaPages.length,
+        initialPages: mangaPages,
+        loadPage: async (i) => mangaPages[i]!,
+        startPage: 19,
+        rtl: true,
+        onProgress: noop,
+        onClose: noop,
+        searchApi: { search: null },
+        thumbApi: { thumb: null },
+        initialSettings: { rtl: true, twoPage: true },
+        jumpRequest: null,
+        bookInfo: "MOBI · 80 MB",
+        onOpenStats: noop,
+      }),
+    );
+    assert.ok(mangaHtml.includes('class="page-img"'), "Full-page MOBI manga must render with .page-img like CBZ");
+    assert.ok(mangaHtml.includes("page-slot left img"), "Left slot must have .img class");
+    assert.ok(mangaHtml.includes("page-slot right img"), "Right slot must have .img class");
+    assert.ok(!mangaHtml.includes("epub-img-page"), "Single-image MOBI manga must bypass .epub-img-page wrapper");
+    assert.ok(!mangaHtml.includes("margin:24px;width:50%"), "MOBI inline wrapper styles must not enter DOM");
+
+    // Prose MOBI page must stay untouched on .epub-page path
+    const novelPages = [
+      {
+        isImage: false,
+        label: "Trang 1",
+        content: "<p>Chương 1. Đây là sách chữ MOBI có nhiều đoạn văn dài bình thường cần giữ nguyên định dạng văn xuôi.</p>",
+      },
+      {
+        isImage: false,
+        label: "Trang 2",
+        content: "<p>Chương 2. Đoạn văn tiếp theo của cuốn tiểu thuyết với đầy đủ chữ và giãn dòng chuẩn.</p>",
+      },
+    ];
+    const novelHtml = renderToStaticMarkup(
+      React.createElement(Reader, {
+        title: "Tiểu thuyết MOBI",
+        bookId: "local:test-novel",
+        format: "mobi",
+        total: novelPages.length,
+        initialPages: novelPages,
+        loadPage: async (i) => novelPages[i]!,
+        startPage: 0,
+        rtl: false,
+        onProgress: noop,
+        onClose: noop,
+        searchApi: { search: null },
+        thumbApi: { thumb: null },
+        initialSettings: { rtl: false, twoPage: true },
+        jumpRequest: null,
+        bookInfo: "MOBI · 2 MB",
+        onOpenStats: noop,
+      }),
+    );
+    assert.ok(novelHtml.includes('class="epub-page"'), "Text MOBI must keep .epub-page rendering");
+    assert.ok(novelHtml.includes('class="page-num"'), "Text MOBI must keep .page-num");
+    assert.ok(!novelHtml.includes('class="page-img"'), "Text MOBI must not render .page-img");
   });
 
   check("MenuSheet renders reading-direction segmented control at TOP for comics & image MOBI", () => {
@@ -922,14 +1008,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.15 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.16 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.15");
-    assert.equal(tauriCfg.version, "0.3.15");
-    assert.equal(APP_VERSION, "0.3.15");
+    assert.equal(pkg.version, "0.3.16");
+    assert.equal(tauriCfg.version, "0.3.16");
+    assert.equal(APP_VERSION, "0.3.16");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 

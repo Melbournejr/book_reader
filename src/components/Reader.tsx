@@ -55,6 +55,7 @@ import {
 } from "./ReaderSheets";
 import { isComicFormat } from "../lib/spread";
 import {
+  extractFullPageImageUrl,
   extractPageImageUrls,
   isFullPageImageHtml,
   isImageBookPages,
@@ -1535,15 +1536,15 @@ export default function Reader({
   // v0.3.8: lấy trang của spread HIỆN TẠI (curLeft/curRight), không lấy
   // nền đang lật (left/right) — nền có thể hiện trang đích.
   const autoDetectCrop = useCallback(async () => {
-    const page = curLeft?.isImage ? curLeft : curRight?.isImage ? curRight : undefined;
-    if (!page) {
+    const imgUrl = extractFullPageImageUrl(curLeft) ?? extractFullPageImageUrl(curRight);
+    if (!imgUrl) {
       setCropMsg("Trang này là chữ, không có ảnh để phát hiện lề.");
       return;
     }
     setCropBusy(true);
     setCropMsg("Đang quét lề trắng…");
     try {
-      const found = await detectMarginsFromImage(page.content);
+      const found = await detectMarginsFromImage(imgUrl);
       setCrop(clampCrop(found));
       setCropMsg(
         `Đã cắt: trên ${found.top}% • phải ${found.right}% • dưới ${found.bottom}% • trái ${found.left}%. Kéo thanh trượt để chỉnh tay.`,
@@ -1984,7 +1985,8 @@ export default function Reader({
     if (!p) {
       return <div key={pageIndex} className="page-face page-loading">Đang tải trang…</div>;
     }
-    const cropActive = p.isImage && hasCrop(crop);
+    const directImgUrl = extractFullPageImageUrl(p);
+    const cropActive = Boolean(directImgUrl) && hasCrop(crop);
     const onImgError = p.isImage && p.fallback
       ? (e: React.SyntheticEvent<HTMLImageElement>) => {
           const img = e.currentTarget;
@@ -2007,14 +2009,14 @@ export default function Reader({
             });
         }
       : undefined;
-    const fullImgHtml = !p.isImage && isFullPageImageHtml(p.content);
+    const fullImgHtml = !directImgUrl && !p.isImage && isFullPageImageHtml(p.content);
     return (
       <div key={pageIndex} className="page-face" style={mirrored ? { transform: "scaleX(-1)" } : undefined}>
-        {p.isImage ? (
+        {directImgUrl ? (
           <img
             key={pageIndex}
             className="page-img"
-            src={p.content}
+            src={directImgUrl}
             alt={p.label}
             decoding="sync"
             draggable={false}
@@ -2333,7 +2335,7 @@ export default function Reader({
               ) : (
                 <div
                   key={leftIndex}
-                  className={`page-slot ${twoPage ? "left" : "single"}${left?.isImage ? " img" : ""}${bookmarks.some((b) => b.page === leftIndex) ? " bookmarked" : ""}`}
+                  className={`page-slot ${twoPage ? "left" : "single"}${extractFullPageImageUrl(left) ? " img" : ""}${bookmarks.some((b) => b.page === leftIndex) ? " bookmarked" : ""}`}
                   style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
                   onPointerDown={(e) => onPointerDown(e, rtl ? 1 : -1, "left")}
                   onPointerMove={onPointerMove}
@@ -2353,7 +2355,7 @@ export default function Reader({
                 ) : (
                   <div
                     key={rightIndex}
-                    className={`page-slot right${right?.isImage ? " img" : ""}${bookmarks.some((b) => b.page === rightIndex) ? " bookmarked" : ""}`}
+                    className={`page-slot right${extractFullPageImageUrl(right) ? " img" : ""}${bookmarks.some((b) => b.page === rightIndex) ? " bookmarked" : ""}`}
                     style={useAspectSlots ? { flex: "none", width: rightSlotW } : undefined}
                     onPointerDown={(e) => onPointerDown(e, rtl ? -1 : 1, "right")}
                     onPointerMove={onPointerMove}

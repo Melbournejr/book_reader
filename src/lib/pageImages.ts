@@ -60,6 +60,22 @@ export function isFullPageImageHtml(html: string): boolean {
 }
 
 /**
+ * Nếu trang chỉ là 1 ảnh toàn trang (CBZ/CBR/PDF hoặc trang MOBI/EPUB
+ * manga chứa đúng 1 ảnh `<img>`/`<image>` và ≤ 24 ký tự hiển thị), trả về
+ * URL ảnh để Reader vẽ thẳng bằng `<img className="page-img">` giống hệt
+ * CBZ — bỏ hoàn toàn thẻ bọc/inline style/flex co ảnh từ HTML MOBI/EPUB.
+ */
+export function extractFullPageImageUrl(
+  page: PageLike | null | undefined,
+): string | null {
+  if (!page || !page.content) return null;
+  if (page.isImage) return page.content;
+  if (!isFullPageImageHtml(page.content)) return null;
+  const urls = extractPageImageUrls(page, 2);
+  return urls.length === 1 ? urls[0]! : null;
+}
+
+/**
  * Cuốn sách có phải truyện tranh hoặc MOBI/EPUB dạng ảnh toàn trang (manga)
  * hay không — dùng để hiện bộ chọn chiều đọc [Trái → Phải] / [Phải → Trái · Manga Nhật]
  * và hỏi chiều đọc lần đầu mở.
