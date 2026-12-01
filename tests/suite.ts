@@ -31,8 +31,17 @@ import {
   curlRadiusAt,
 } from "../src/lib/curlGeometry";
 import { CurlLeaf, CURL_LEAF_MAX_STRIPS } from "../src/components/CurlLeaf";
+import { BookCover } from "../src/components/Library";
 import Reader from "../src/components/Reader";
 import { MenuSheet } from "../src/components/ReaderSheets";
+import {
+  CoverCache,
+  CoverQueue,
+  loadEpubCover,
+  loadMobiCover,
+  loadPdfCover,
+  supportsLazyBookCover,
+} from "../src/lib/covers";
 import {
   extractFullPageImageUrl,
   extractPageImageUrls,
@@ -615,7 +624,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.16");
+    assert.equal(APP_VERSION, "0.3.17");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1008,20 +1017,194 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.16 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.17 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.16");
-    assert.equal(tauriCfg.version, "0.3.16");
-    assert.equal(APP_VERSION, "0.3.16");
+    assert.equal(pkg.version, "0.3.17");
+    assert.equal(tauriCfg.version, "0.3.17");
+    assert.equal(APP_VERSION, "0.3.17");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
     const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
     assert.ok(css.includes("button.nav-zone:hover:not(:disabled)"));
     assert.ok(css.includes("width: 32px;"));
+  });
+
+  // =========================================================================
+  // 7. LAZY SHELF COVERS: PDF, MOBI, EPUB, LRU CACHE, QUEUE & CLEANUP (v0.3.17)
+  // =========================================================================
+  await checkAsync("loadPdfCover renders page 0, downscales, always closes PDF, and keeps fallback on password", async () => {
+    assert.equal(supportsLazyBookCover("pdf"), true);
+    assert.equal(supportsLazyBookCover("mobi"), true);
+    assert.equal(supportsLazyBookCover("epub"), true);
+    assert.equal(supportsLazyBookCover("cbr"), false);
+
+    // 1. Happy path: renders page 0, downscales <=240px, and closes PDF document
+    let closedCount = 0;
+    let renderedPage = -1;
+    let downscaleMaxW = 0;
+    const okThumb = await loadPdfCover("E:\\Hesman\\Tap_01.pdf", 22 * 1024 * 1024, {
+      openPdf: async (_p, sz) => {
+        assert.equal(sz, 22 * 1024 * 1024);
+        return {
+          renderThumb: async (i) => {
+            renderedPage = i;
+            return "data:image/jpeg;base64,RAWTHUMB";
+          },
+          close: () => {
+            closedCount++;
+          },
+        };
+      },
+      downscale: async (_url, maxW) => {
+        downscaleMaxW = maxW ?? 0;
+        return "data:image/jpeg;base64,SMALL240";
+      },
+    });
+    assert.equal(okThumb, "data:image/jpeg;base64,SMALL240");
+    assert.equal(renderedPage, 0);
+    assert.equal(downscaleMaxW, 240);
+    assert.equal(closedCount, 1);
+
+    // 2. renderThumb error: still closes PDF document and returns null
+    let closedOnErr = 0;
+    const errThumb = await loadPdfCover("E:\\Hesman\\Corrupt.pdf", 1024, {
+      openPdf: async () => ({
+        renderThumb: async () => {
+          throw new Error("corrupt page 0");
+        },
+        close: () => {
+          closedOnErr++;
+        },
+      }),
+    });
+    assert.equal(errThumb, null);
+    assert.equal(closedOnErr, 1);
+
+    // 3. Password-protected PDF (PDF_MAT_KHAU): returns null silently, never throws/prompts
+    const lockedThumb = await loadPdfCover("E:\\Hesman\\Locked.pdf", 1024, {
+      openPdf: async () => {
+        throw new Error("PDF_MAT_KHAU");
+      },
+    });
+    assert.equal(lockedThumb, null);
+  });
+
+  await checkAsync("CoverCache(60) LRU, CoverQueue(2) concurrency limit, MOBI/EPUB covers & BookCover SSR", async () => {
+    const cache = new CoverCache(3);
+    let calls = 0;
+    const [a1, a2] = await Promise.all([
+      cache.load("pdf:a", async () => {
+        calls++;
+        await new Promise((r) => setTimeout(r, 10));
+        return "data:image/jpeg;base64,A";
+      }),
+      cache.load("pdf:a", async () => {
+        calls++;
+        return "data:image/jpeg;base64,A2";
+      }),
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(a1, "data:image/jpeg;base64,A");
+    assert.equal(a2, "data:image/jpeg;base64,A");
+    await cache.load("pdf:b", async () => "data:image/jpeg;base64,B");
+    await cache.load("pdf:c", async () => "data:image/jpeg;base64,C");
+    // Touch a so b is oldest, then insert d -> b evicted
+    assert.equal(cache.get("pdf:a"), "data:image/jpeg;base64,A");
+    await cache.load("pdf:d", async () => "data:image/jpeg;base64,D");
+    assert.equal(cache.size, 3);
+    assert.equal(cache.get("pdf:b"), null);
+    assert.equal(cache.get("pdf:a"), "data:image/jpeg;base64,A");
+
+    // Failed/password cover cached negatively so it is not re-attempted on scroll
+    let failCalls = 0;
+    assert.equal(
+      await cache.load("pdf:locked", async () => {
+        failCalls++;
+        return null;
+      }),
+      null,
+    );
+    assert.equal(
+      await cache.load("pdf:locked", async () => {
+        failCalls++;
+        return "should-not-run";
+      }),
+      null,
+    );
+    assert.equal(failCalls, 1);
+
+    // Concurrency queue caps parallel renders at 2 and skips aborted queued items
+    const q = new CoverQueue(2);
+    let active = 0;
+    let maxActive = 0;
+    let skippedRan = false;
+    const abortCtrl = new AbortController();
+    const jobs = [0, 1, 2, 3].map(() =>
+      q.run(async () => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 12));
+        active--;
+        return "ok";
+      }),
+    );
+    const abortedJob = q.run(async () => {
+      skippedRan = true;
+      return "nope";
+    }, abortCtrl.signal);
+    abortCtrl.abort();
+    await Promise.all([...jobs, abortedJob]);
+    assert.ok(maxActive <= 2, `Expected maxActive <= 2, got ${maxActive}`);
+    assert.equal(skippedRan, false);
+
+    // MOBI cover reads only header probe (~64KB) and returns mio-page://mobi/... URL
+    const mobi = createVirtualMobi({
+      textRecordCount: 400,
+      targetFileSize: 412 * 1024 * 1024,
+    });
+    let mobiCoverBytes = 0;
+    const mobiCover = await loadMobiCover(
+      "E:\\Manga\\Battle.mobi",
+      mobi.totalSize,
+      async (p, off, len) => {
+        mobiCoverBytes += len;
+        return mobi.readRange(p, off, len);
+      },
+    );
+    assert.ok(mobiCover !== null && mobiCover.startsWith("mio-page://mobi/E%3A%5CManga%5CBattle.mobi/"));
+    assert.ok(mobiCoverBytes < 128 * 1024, `MOBI cover should only read header, got ${mobiCoverBytes}`);
+
+    // EPUB cover extracts image from chapter 0, or returns null for text-only chapter 0
+    const epubCover = await loadEpubCover("E:\\Books\\Illustrated.epub", {
+      epubToc: async () => [{ title: "Cover", href: "OEBPS/Text/cover.xhtml" }],
+      epubChapter: async () => '<html><body><img src="../Images/cover.jpg"/></body></html>',
+    });
+    assert.equal(
+      epubCover,
+      "mio-page://epub/E%3A%5CBooks%5CIllustrated.epub/OEBPS%2FImages%2Fcover.jpg",
+    );
+    const epubTextOnly = await loadEpubCover("E:\\Books\\TextOnly.epub", {
+      epubToc: async () => [{ title: "Ch 1", href: "OEBPS/ch1.xhtml" }],
+      epubChapter: async () => "<html><body><p>Chương 1 không có ảnh bìa.</p></body></html>",
+    });
+    assert.equal(epubTextOnly, null);
+
+    // BookCover SSR keeps existing gradient + title + format badge fallback intact
+    const coverHtml = renderToStaticMarkup(
+      React.createElement(BookCover, {
+        title: "Hesman Tập 01.pdf",
+        format: "pdf",
+        path: "E:\\Hesman\\Hesman Tập 01.pdf",
+        size: 22 * 1024 * 1024,
+      }),
+    );
+    assert.ok(coverHtml.includes("Hesman Tập 01.pdf"));
+    assert.ok(coverHtml.includes("fmt-badge"));
+    assert.ok(coverHtml.includes("#5d2320"));
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);

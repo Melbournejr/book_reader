@@ -260,6 +260,8 @@ export interface MobiHeader {
   textRecCount: number;
   /** Chỉ số PDB record đầu tiên chứa ảnh (offset 108 trong Record 0; 0 nếu không ghi). */
   firstImageIndex: number;
+  /** Offset ảnh bìa tương đối từ `firstImageIndex` (EXTH 201 CoverOffset / 202 ThumbOffset; -1 nếu không có). */
+  coverOffset: number;
   /** Cờ trailing bytes cuối mỗi text record (offset 242 trong Record 0). */
   extraFlags: number;
 }
@@ -305,6 +307,18 @@ export function resolveMobiImageRecord(
     if (mapped < nRec) return mapped;
   }
   return recIndex;
+}
+
+/** Tìm chỉ số PDB record của ảnh bìa MOBI (ưu tiên EXTH CoverOffset/ThumbOffset,
+ *  rồi tới ảnh đầu tiên `firstImageIndex`). Trả null nếu sách không có ảnh. */
+export function resolveMobiCoverRecord(header: MobiHeader, nRec: number): number | null {
+  const first = header.firstImageIndex;
+  if (first <= 0 || first >= 0xffffffff || first >= nRec) return null;
+  if (header.coverOffset >= 0) {
+    const idx = first + header.coverOffset;
+    if (idx < nRec) return idx;
+  }
+  return first;
 }
 
 /** Đọc header MOBI từ record 0 (đã lấy riêng bằng read_range). Dùng
@@ -354,7 +368,9 @@ export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHead
       if (t.trim()) title = t.trim();
     }
   }
-  // EXTH (nếu có): record type 503 = tiêu đề đầy đủ, ưu tiên hơn full name.
+  // EXTH (nếu có): record type 503 = tiêu đề đầy đủ, 201 = CoverOffset, 202 = ThumbOffset.
+  let coverOffset = -1;
+  let thumbOffset = -1;
   if (exthFlags & 0x40) {
     try {
       const exthStart = 16 + headerLen;
@@ -370,6 +386,12 @@ export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHead
           if (type === 503) {
             const t = decodeText(r0.subarray(p + 8, p + len), encoding);
             if (t.trim()) title = t.trim();
+          } else if (type === 201 && len >= 12) {
+            const v = r0u32(p + 8);
+            if (v !== 0xffffffff) coverOffset = v;
+          } else if (type === 202 && len >= 12) {
+            const v = r0u32(p + 8);
+            if (v !== 0xffffffff) thumbOffset = v;
           }
           p += len;
         }
@@ -385,6 +407,7 @@ export function parseMobiHeader(r0: Uint8Array, fallbackTitle: string): MobiHead
     textLength,
     textRecCount,
     firstImageIndex,
+    coverOffset: coverOffset >= 0 ? coverOffset : thumbOffset,
     extraFlags,
   };
 }

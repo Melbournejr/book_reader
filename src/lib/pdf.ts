@@ -194,11 +194,13 @@ export async function openPdf(
     initial,
   );
   let doc: PDFDocumentProxy;
+  const loadingTask = getDocument({ range: transport, standardFontDataUrl });
   try {
     // standardFontDataUrl: font chuẩn (Helvetica/Times/...) để render
     // đúng chữ thay vì font hệ thống — file .pfb trong public/standard_fonts/.
-    doc = await getDocument({ range: transport, standardFontDataUrl }).promise;
+    doc = await loadingTask.promise;
   } catch (e) {
+    void loadingTask.destroy().catch(() => {});
     if (e instanceof PasswordException) throw new Error("PDF_MAT_KHAU");
     throw e;
   }
@@ -216,7 +218,10 @@ export async function openPdf(
     const v1 = page.getViewport({ scale: 1 });
     const scale = Math.min(2, 1600 / Math.max(1, v1.width));
     const viewport = page.getViewport({ scale });
-    const canvas = makeCanvas(Math.floor(viewport.width), Math.floor(viewport.height));
+    const canvas = makeCanvas(
+      Math.max(1, Math.floor(viewport.width)),
+      Math.max(1, Math.floor(viewport.height)),
+    );
     await page.render({ canvas, viewport }).promise;
     page.cleanup();
     if (highlighted) {
@@ -250,7 +255,10 @@ export async function openPdf(
     const v1 = page.getViewport({ scale: 1 });
     const scale = Math.min(0.5, 240 / Math.max(1, v1.width));
     const viewport = page.getViewport({ scale });
-    const canvas = makeCanvas(Math.floor(viewport.width), Math.floor(viewport.height));
+    const canvas = makeCanvas(
+      Math.max(1, Math.floor(viewport.width)),
+      Math.max(1, Math.floor(viewport.height)),
+    );
     await page.render({ canvas, viewport }).promise;
     page.cleanup();
     return canvas.toDataURL("image/jpeg", 0.7);

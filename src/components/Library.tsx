@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BookMeta, HistoryEntry } from "../types";
 import { api } from "../lib/api";
+import {
+  getCachedBookCover,
+  loadBookCover,
+  supportsLazyBookCover,
+} from "../lib/covers";
 import { pageUrl } from "../lib/pageUrl";
 import { isComicFormat } from "../lib/spread";
 
@@ -35,44 +40,72 @@ function formatSize(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** Bìa sách: truyện CBZ trên máy thì tải lười trang đầu làm ảnh bìa,
- *  còn lại dùng gradient + tên sách theo thiết kế. */
+/** Bìa sách: CBZ/PDF/MOBI/EPUB trên máy tải lười trang bìa khi thẻ cuộn tới
+ *  (IntersectionObserver, rootMargin 200px, cache LRU 60 ảnh); lỗi hoặc file
+ *  có mật khẩu giữ nguyên bìa gradient + tên sách theo thiết kế. */
 export function BookCover({
   title,
   author,
   format,
   path,
+  size,
   className,
 }: {
   title: string;
   author?: string | null;
   format: string;
   path?: string | null;
+  size?: number;
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [img, setImg] = useState<string | null>(null);
-  const [tried, setTried] = useState(false);
+  const [img, setImg] = useState<string | null>(() =>
+    path && supportsLazyBookCover(format) ? getCachedBookCover(format, path) : null,
+  );
 
   useEffect(() => {
+    const fmt = format.toLowerCase();
+    if (!path) {
+      setImg(null);
+      return;
+    }
+    if (fmt !== "cbz" && !supportsLazyBookCover(fmt)) {
+      setImg(null);
+      return;
+    }
+    if (supportsLazyBookCover(fmt)) {
+      const cached = getCachedBookCover(fmt, path);
+      if (cached) {
+        setImg(cached);
+        return;
+      }
+    }
     setImg(null);
-    setTried(false);
-    if (format.toLowerCase() !== "cbz" || !path) return;
     const el = ref.current;
     if (!el) return;
+    let alive = true;
+    const ac = new AbortController();
     const io = new IntersectionObserver(
       (es) => {
-        if (es.some((e) => e.isIntersecting)) {
-          io.disconnect();
+        if (!es.some((e) => e.isIntersecting)) return;
+        io.disconnect();
+        if (fmt === "cbz") {
           setImg(pageUrl("cbz", path, 0));
-          setTried(true);
+          return;
         }
+        void loadBookCover(fmt, path, size, ac.signal).then((url) => {
+          if (alive && url) setImg(url);
+        });
       },
       { rootMargin: "200px" },
     );
     io.observe(el);
-    return () => io.disconnect();
-  }, [format, path]);
+    return () => {
+      alive = false;
+      ac.abort();
+      io.disconnect();
+    };
+  }, [format, path, size]);
 
   return (
     <div ref={ref} className={className ?? "cover"} style={{ background: formatGradient(format) }}>
@@ -82,7 +115,7 @@ export function BookCover({
           alt=""
           decoding="async"
           onError={() => {
-            if (!path || img.startsWith("data:")) {
+            if (format.toLowerCase() !== "cbz" || !path || img.startsWith("data:")) {
               setImg(null);
               return;
             }
@@ -312,6 +345,11 @@ export default function Library({
             title={continueBook.title}
             format={continueBook.format}
             path={continueBook.source === "telegram" ? null : continueBook.path}
+            size={
+              continueBook.path
+                ? localBooks.find((m) => m.path === continueBook.path)?.size
+                : undefined
+            }
             className="cc-cover"
           />
         </div>
@@ -337,6 +375,7 @@ export default function Library({
                 author={it.author}
                 format={it.format}
                 path={it.source === "telegram" ? null : it.path}
+                size={it.size}
               />
               <div className="bk-title">{it.title}</div>
               <div className="bk-meta">
