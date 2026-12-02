@@ -309,6 +309,71 @@ export function resolveMobiImageRecord(
   return recIndex;
 }
 
+/** Thông tin ảnh bìa tối thiểu từ Record 0 (dùng cho kệ sách — vẫn đọc được
+ *  cover JPEG không nén ngay cả khi text dùng nén HUFF/CDIC; chỉ chặn DRM). */
+export interface MobiCoverInfo {
+  firstImageIndex: number;
+  coverOffset: number;
+  thumbOffset: number;
+}
+
+export function parseMobiCoverHeader(r0: Uint8Array): MobiCoverInfo | null {
+  if (r0.length < 24) return null;
+  const r0v = new DataView(r0.buffer, r0.byteOffset, r0.byteLength);
+  const r0u16 = (o: number) => (o + 2 <= r0.byteLength ? r0v.getUint16(o, false) : 0);
+  const r0u32 = (o: number) => (o + 4 <= r0.byteLength ? r0v.getUint32(o, false) : 0);
+  const encryption = r0u16(12) !== 0 ? r0u16(12) : r0u16(14);
+  if (encryption !== 0) return null;
+  if (ascii(r0, 16, 4) !== "MOBI") return null;
+  const headerLen = r0u32(20);
+  const firstImageIndex = r0u32(108);
+  const exthFlags = r0u32(128);
+  let coverOffset = -1;
+  let thumbOffset = -1;
+  if (exthFlags & 0x40) {
+    try {
+      const exthStart = 16 + headerLen;
+      if (ascii(r0, exthStart, 4) === "EXTH") {
+        const exthLen = r0u32(exthStart + 4);
+        const count = r0u32(exthStart + 8);
+        let p = exthStart + 12;
+        const end = Math.min(r0.length, exthStart + exthLen);
+        for (let k = 0; k < count && p + 8 <= end; k++) {
+          const type = r0u32(p);
+          const len = r0u32(p + 4);
+          if (len < 8 || p + len > end) break;
+          if (type === 201 && len >= 12) {
+            const v = r0u32(p + 8);
+            if (v !== 0xffffffff) coverOffset = v;
+          } else if (type === 202 && len >= 12) {
+            const v = r0u32(p + 8);
+            if (v !== 0xffffffff) thumbOffset = v;
+          }
+          p += len;
+        }
+      }
+    } catch {
+      // EXTH lỗi thì dùng firstImageIndex.
+    }
+  }
+  return { firstImageIndex, coverOffset, thumbOffset };
+}
+
+/** Danh sách ứng viên chỉ số PDB record chứa ảnh bìa theo thứ tự ưu tiên:
+ *  EXTH 201 (CoverOffset) -> EXTH 202 (ThumbOffset) -> 6 record đầu từ firstImageIndex. */
+export function mobiCoverCandidates(info: MobiCoverInfo, nRec: number): number[] {
+  const first = info.firstImageIndex;
+  if (first <= 0 || first >= 0xffffffff || first >= nRec) return [];
+  const out: number[] = [];
+  const push = (idx: number) => {
+    if (idx > 0 && idx < nRec && !out.includes(idx)) out.push(idx);
+  };
+  if (info.coverOffset >= 0) push(first + info.coverOffset);
+  if (info.thumbOffset >= 0) push(first + info.thumbOffset);
+  for (let d = 0; d < 6; d++) push(first + d);
+  return out;
+}
+
 /** Tìm chỉ số PDB record của ảnh bìa MOBI (ưu tiên EXTH CoverOffset/ThumbOffset,
  *  rồi tới ảnh đầu tiên `firstImageIndex`). Trả null nếu sách không có ảnh. */
 export function resolveMobiCoverRecord(header: MobiHeader, nRec: number): number | null {

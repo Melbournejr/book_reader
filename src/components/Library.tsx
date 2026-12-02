@@ -1,20 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BookMeta, HistoryEntry } from "../types";
 import { api } from "../lib/api";
 import {
   getCachedBookCover,
   loadBookCover,
+  rememberBookCover,
   supportsLazyBookCover,
 } from "../lib/covers";
 import { pageUrl } from "../lib/pageUrl";
-import { isComicFormat } from "../lib/spread";
-
-/** Chuẩn hóa tiến độ đọc về khoảng 0..1 (tương thích cả DB lưu 0..1 lẫn 0..100). */
-function normProgress01(percent: number): number {
-  if (!Number.isFinite(percent) || percent <= 0) return 0;
-  const v = percent > 1.0001 ? percent / 100 : percent;
-  return Math.min(1, Math.max(0, v));
-}
+import {
+  buildLibraryItems,
+  normProgress01,
+  shelfState,
+  type LibraryFilter,
+  type LibraryGridItem,
+} from "../lib/shelfState";
 
 /** Gradient bìa theo định dạng (theo thiết kế v0.3.0: cv1–cv8). */
 function formatGradient(format: string): string {
@@ -41,8 +41,9 @@ function formatSize(bytes: number): string {
 }
 
 /** Bìa sách: CBZ/PDF/MOBI/EPUB trên máy tải lười trang bìa khi thẻ cuộn tới
- *  (IntersectionObserver, rootMargin 200px, cache LRU 60 ảnh); lỗi hoặc file
- *  có mật khẩu giữ nguyên bìa gradient + tên sách theo thiết kế. */
+ *  (IntersectionObserver, rootMargin 200px) và giữ cache bền cấp ứng dụng để
+ *  thoát sách quay về kệ thấy bìa ngay lập tức; lỗi hoặc file có mật khẩu
+ *  giữ nguyên bìa gradient + tên sách theo thiết kế. */
 export function BookCover({
   title,
   author,
@@ -60,7 +61,7 @@ export function BookCover({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [img, setImg] = useState<string | null>(() =>
-    path && supportsLazyBookCover(format) ? getCachedBookCover(format, path) : null,
+    path ? getCachedBookCover(format, path) : null,
   );
 
   useEffect(() => {
@@ -73,12 +74,10 @@ export function BookCover({
       setImg(null);
       return;
     }
-    if (supportsLazyBookCover(fmt)) {
-      const cached = getCachedBookCover(fmt, path);
-      if (cached) {
-        setImg(cached);
-        return;
-      }
+    const cached = getCachedBookCover(fmt, path);
+    if (cached) {
+      setImg(cached);
+      return;
     }
     setImg(null);
     const el = ref.current;
@@ -90,7 +89,9 @@ export function BookCover({
         if (!es.some((e) => e.isIntersecting)) return;
         io.disconnect();
         if (fmt === "cbz") {
-          setImg(pageUrl("cbz", path, 0));
+          const url = pageUrl("cbz", path, 0);
+          rememberBookCover("cbz", path, url);
+          setImg(url);
           return;
         }
         void loadBookCover(fmt, path, size, ac.signal).then((url) => {
@@ -121,7 +122,10 @@ export function BookCover({
             }
             api
               .cbzPage(path, 0)
-              .then((p) => setImg(p.data_url))
+              .then((p) => {
+                rememberBookCover("cbz", path, p.data_url);
+                setImg(p.data_url);
+              })
               .catch(() => setImg(null));
           }}
         />
@@ -136,28 +140,13 @@ export function BookCover({
   );
 }
 
-type Filter = "all" | "local" | "telegram" | "opds" | "comic" | "reading";
-
-interface GridItem {
-  key: string;
-  title: string;
-  author: string | null;
-  format: string;
-  size: number;
-  source: "local" | "telegram";
-  progress: number | null; // 0..1, null = chưa đọc
-  path?: string | null;
-  history?: HistoryEntry;
-  local?: BookMeta;
-}
-
 interface Props {
   localBooks: BookMeta[];
   history: HistoryEntry[];
   /** Đường dẫn các file đã tải về qua OPDS (để lọc chip OPDS). */
   opdsPaths: string[];
   continueBook: HistoryEntry | null;
-  onOpenLocal: (m: BookMeta) => void;
+  onOpenLocal: (m: BookMeta, startPage?: number) => void;
   onPickFile: () => void;
   onPickFolder: () => void;
   onResume: (h: HistoryEntry) => void;
@@ -169,7 +158,7 @@ interface Props {
 }
 
 /** Thư viện (v0.3.0): thẻ "Tiếp tục đọc" + kệ sách, lọc theo nguồn.
- *  Telegram chỉ hiện sách đã từng đọc (lịch sử); mở lại từ màn Nguồn sách. */
+ *  Giữ nguyên bộ lọc + vị trí cuộn của kệ khi mở sách rồi thoát về. */
 export default function Library({
   localBooks,
   history,
@@ -184,98 +173,72 @@ export default function Library({
   onRemoveHistory,
 }: Props) {
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilter] = useState<LibraryFilter>(() => shelfState.getFilter());
+  const screenRef = useRef<HTMLDivElement>(null);
 
-  const reading = useMemo(
-    () => history.filter((h) => h.status === "reading"),
-    [history],
-  );
   const telegramHistory = useMemo(
     () => history.filter((h) => h.source === "telegram"),
     [history],
   );
 
-  const items: GridItem[] = useMemo(() => {
-    const byId = new Map<string, HistoryEntry>();
-    for (const h of history) byId.set(h.id, h);
-    const q = query.trim().toLowerCase();
-    const match = (t: string) => !q || t.toLowerCase().includes(q);
+  const items: LibraryGridItem[] = useMemo(
+    () => buildLibraryItems({ filter, query, localBooks, history, opdsPaths }),
+    [filter, query, localBooks, history, opdsPaths],
+  );
 
-    const fromLocal = (m: BookMeta): GridItem => {
-      const h = byId.get(m.id) ?? byId.get(`local:${m.path}`);
-      return {
-        key: `local:${m.path}`,
-        title: m.name,
-        author: null,
-        format: m.format,
-        size: m.size,
-        source: "local",
-        progress: h ? normProgress01(h.percent) : null,
-        path: m.path,
-        history: h,
-        local: m,
-      };
+  // Khôi phục vị trí cuộn của bộ lọc hiện tại khi Library mount lại sau khi thoát sách
+  // hoặc khi đổi bộ lọc chip.
+  useLayoutEffect(() => {
+    const el = screenRef.current;
+    if (!el) return;
+    const saved = shelfState.getScroll(filter);
+    el.scrollTop = saved;
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (screenRef.current) screenRef.current.scrollTop = saved;
+          })
+        : 0;
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
     };
-    const fromHistory = (h: HistoryEntry): GridItem => ({
-      key: `hist:${h.id}`,
-      title: h.title,
-      author: null,
-      format: h.format,
-      size: 0,
-      source: h.source === "telegram" ? "telegram" : "local",
-      progress: normProgress01(h.percent),
-      path: h.path,
-      history: h,
-    });
+  }, [filter, localBooks.length]);
 
-    let list: GridItem[];
-    switch (filter) {
-      case "local":
-        list = localBooks.map(fromLocal);
-        break;
-      case "telegram":
-        list = telegramHistory.map(fromHistory);
-        break;
-      case "opds":
-        list = localBooks.filter((m) => opdsPaths.includes(m.path)).map(fromLocal);
-        break;
-      case "comic":
-        list = localBooks.filter((m) => isComicFormat(m.format)).map(fromLocal);
-        break;
-      case "reading":
-        list = reading.map(fromHistory);
-        break;
-      default: {
-        // Tất cả: sách máy + sách Telegram chưa có trên máy (không trùng).
-        const localPaths = new Set(localBooks.map((m) => m.path));
-        const extra = telegramHistory.filter(
-          (h) => !(h.path && localPaths.has(h.path)),
-        );
-        list = [...localBooks.map(fromLocal), ...extra.map(fromHistory)];
-        break;
-      }
-    }
-    return list.filter((it) => match(it.title));
-  }, [filter, query, localBooks, history, opdsPaths, reading, telegramHistory]);
+  const saveCurrentScroll = () => {
+    const el = screenRef.current;
+    if (el) shelfState.setScroll(filter, el.scrollTop);
+  };
+
+  const selectFilter = (next: LibraryFilter) => {
+    saveCurrentScroll();
+    shelfState.setFilter(next);
+    setFilter(next);
+  };
 
   const totalCount = localBooks.length + telegramHistory.length;
   const showContinue = continueBook !== null;
 
-  const openItem = (it: GridItem) => {
+  const openItem = (it: LibraryGridItem) => {
+    saveCurrentScroll();
+    // Nếu đã ghép được BookMeta local trên kệ, mở trực tiếp luôn (không đi vòng
+    // qua onResume -> fileMetadata), giữ nguyên trang đang đọc khi mở từ "Đang đọc dở".
+    if (it.local) {
+      const startPage = filter === "reading" ? (it.history?.current_page ?? 0) : 0;
+      onOpenLocal(it.local, startPage);
+      return;
+    }
     if (it.history && !it.history.file_exists && it.source === "local") {
       // File bị dời/xóa: bấm vào để chỉ lại đường dẫn, không mở lỗi.
       onRelink(it.history);
       return;
     }
-    if (it.local) {
-      onOpenLocal(it.local);
-    } else if (it.history) {
+    if (it.history) {
       if (it.history.source === "telegram") onOpenSources();
       else onResume(it.history);
     }
   };
 
-  const chips: { id: Filter; label: string }[] = [
+  const chips: { id: LibraryFilter; label: string }[] = [
     { id: "all", label: "Tất cả" },
     { id: "local", label: "Máy này" },
     { id: "telegram", label: "Telegram" },
@@ -285,7 +248,11 @@ export default function Library({
   ];
 
   return (
-    <div className="screen">
+    <div
+      className="screen"
+      ref={screenRef}
+      onScroll={(e) => shelfState.setScroll(filter, e.currentTarget.scrollTop)}
+    >
       <div className="screen-head">
         <h1>Thư viện</h1>
         <span className="sub">
@@ -311,7 +278,7 @@ export default function Library({
           <button
             key={c.id}
             className={`chip${filter === c.id ? " active" : ""}`}
-            onClick={() => setFilter(c.id)}
+            onClick={() => selectFilter(c.id)}
           >
             {c.label}
           </button>
@@ -333,7 +300,13 @@ export default function Library({
               <i style={{ width: `${Math.round(normProgress01(continueBook.percent) * 100)}%` }} />
             </div>
             <div className="cc-actions">
-              <button className="btn-read" onClick={() => onResume(continueBook)}>
+              <button
+                className="btn-read"
+                onClick={() => {
+                  saveCurrentScroll();
+                  onResume(continueBook);
+                }}
+              >
                 Đọc tiếp →
               </button>
               <button className="ghost" onClick={() => onRemoveHistory(continueBook.id)}>

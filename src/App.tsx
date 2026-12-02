@@ -69,6 +69,7 @@ export default function App() {
   const pdfHlRef = useRef<{ page: number; rects: PdfRect[] } | null>(null);
   const [title, setTitle] = useState("");
   const [loading, setLoading] = useState("");
+  const [openError, setOpenError] = useState("");
   /** Mặc định RTL chung cho sách chưa có cài đặt riêng (Cài đặt).
    *  Truyện tranh (CBZ/CBR) thì auto-RTL khi mở, xem resolveInitialRtl. */
   const [rtl, setRtl] = useState(false);
@@ -295,6 +296,7 @@ export default function App() {
   // ---- Mở sách local: CBZ/CBR đọc lười từng trang, EPUB/MOBI đọc chương,
   // PDF render từng trang qua pdf.js (range transport, không nạp cả file) ----
   const openLocal = async (meta: BookMeta, startPage = 0) => {
+    setOpenError("");
     setLoading(`Đang mở ${meta.name}…`);
     try {
       if (meta.format === "cbz") {
@@ -533,11 +535,11 @@ export default function App() {
           format: "cbr",
         });
       } else {
-        setLoading(`Định dạng ${meta.format.toUpperCase()} chưa hỗ trợ ở bản này.`);
+        setOpenError(`Định dạng ${meta.format.toUpperCase()} chưa hỗ trợ ở bản này.`);
         return;
       }
     } catch (e) {
-      setLoading(`Lỗi mở sách: ${friendlyOpenError(e)}`);
+      setOpenError(`Lỗi mở sách (${meta.name}): ${friendlyOpenError(e)}`);
     } finally {
       setLoading("");
     }
@@ -592,11 +594,21 @@ export default function App() {
 
   const resume = async (h: HistoryEntry) => {
     if (h.source === "local" && h.path) {
+      const norm = (p: string) => p.trim().replace(/\\/g, "/").toLowerCase();
+      const matched = localBooks.find(
+        (m) => m.id === h.id || norm(m.path) === norm(h.path!),
+      );
+      if (matched) {
+        await openLocal(matched, h.current_page);
+        return;
+      }
       try {
         const meta = await api.fileMetadata(h.path);
         await openLocal(meta, h.current_page);
       } catch {
-        setLoading("Không mở được — file đã bị dời hoặc xóa. Bấm vào sách đó trong thư viện để chỉ lại đường dẫn.");
+        setOpenError(
+          `Không mở được "${h.title}" — file đã bị dời hoặc xóa. Bấm vào sách đó trong thư viện để chỉ lại đường dẫn.`,
+        );
       }
     } else {
       // Sách Telegram: mở lại từ màn Nguồn sách (panel Telegram giữ client).
@@ -801,6 +813,14 @@ export default function App() {
 
       <div className="main">
         {loading && <div className="loading-bar">{loading}</div>}
+        {openError && (
+          <div className="error-bar" role="alert">
+            <span>{openError}</span>
+            <button type="button" onClick={() => setOpenError("")} aria-label="Đóng thông báo lỗi">
+              ✕
+            </button>
+          </div>
+        )}
         {open && reader ? (
           <Reader
             title={title}
@@ -827,7 +847,7 @@ export default function App() {
             history={history}
             opdsPaths={opdsPaths}
             continueBook={continueBook}
-            onOpenLocal={(b) => void openLocal(b)}
+            onOpenLocal={(b, startPage) => void openLocal(b, startPage ?? 0)}
             onPickFile={() => void pickFile()}
             onPickFolder={() => void pickFolder()}
             onResume={(h) => void resume(h)}

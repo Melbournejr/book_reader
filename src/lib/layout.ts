@@ -80,7 +80,10 @@ export function computeSpreadLayout(input: SpreadLayoutInput): SpreadLayout {
       ? leftSlotW + rightSlotW
       : leftSlotW
     : baseW;
-  const effH = Math.min(baseH, vpH);
+  // Luôn dùng toàn bộ chiều cao layout `baseH` làm mẫu số để khi viewport thấp hơn
+  // `baseH` (màn laptop / DPI 125–150%), `fitScale` vẫn co trang vừa khít chiều cao
+  // và không cắt mất dòng cuối của trang PDF.
+  const effH = Math.max(1, baseH);
   const fitScale =
     fit === "width"
       ? vpW / naturalW
@@ -192,4 +195,27 @@ export function flipAxisTiltDeg(grab: Pt, point: Pt): number {
   const dy = point.y - grab.y;
   if (Math.hypot(dx, dy) < 2) return 0;
   return (Math.atan2(Math.abs(dy), Math.abs(dx)) * 180) / Math.PI;
+}
+
+/**
+ * Ghi nhận tỉ lệ rộng/cao của một trang ảnh vào map với lượng tử hóa 4 chữ số
+ * thập phân. Trả về `true` chỉ khi tỉ lệ thật sự đổi (> 1e-4) để tránh vòng
+ * lặp re-render / đổi layout khi `onLoad` hoặc `decodeImages` báo lại cùng ảnh.
+ */
+export function updateAspectMap(
+  map: Map<number, number>,
+  index: number,
+  w: number,
+  h: number,
+): boolean {
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return false;
+  }
+  const quantized = Math.round((w / h) * 10000) / 10000;
+  const prev = map.get(index);
+  if (prev !== undefined && Math.abs(prev - quantized) <= 1e-4) {
+    return false;
+  }
+  map.set(index, quantized);
+  return true;
 }

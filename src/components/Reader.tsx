@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { easeOutCubic, easeOutQuint, easeInOutCubic, FLIP_MS, FLIP_MOUNT_K, FLIP_MOUNT_T, lerpPt, clampDragPoint, clampPullAngle, dragFrac, dragSettleMs, tweenPoint, quadBezier, type Pt } from "../lib/curl";
-import { computeSpreadLayout, curlAnchors, curlArcControl } from "../lib/layout";
+import { computeSpreadLayout, curlAnchors, curlArcControl, updateAspectMap } from "../lib/layout";
 import { CurlLeaf, type CurlLeafHandle } from "./CurlLeaf";
 import {
   flipBaseSides,
@@ -256,6 +256,9 @@ export default function Reader({
   // lại nữa). Trước đây giá trị bị bỏ (chỉ dùng setter).
   const [cacheVersion, setCacheVersion] = useState(0);
   const cacheDirtyRef = useRef(false);
+  // Trang kết xuất lỗi hoặc trắng bất thường — KHÔNG bao giờ ghi vào cacheRef
+  // như trang hoàn chỉnh; lưu thông báo để hiện nút "Thử lại" thay vì trắng trơn.
+  const failedPagesRef = useRef(new Map<number, string>());
 
   // ---- v0.3.4: tỉ lệ thật của từng trang ảnh (rộng/cao) ----
   // Đang giữa cú lật (`busyRef.current`) thì chỉ ghi vào map, hoãn tăng
@@ -265,10 +268,7 @@ export default function Reader({
   const aspectDirtyRef = useRef(false);
   const [, setAspectVersion] = useState(0);
   const noteAspect = useCallback((index: number, w: number, h: number) => {
-    if (!w || !h) return;
-    const a = w / h;
-    if (aspectRef.current.get(index) !== a) {
-      aspectRef.current.set(index, a);
+    if (updateAspectMap(aspectRef.current, index, w, h)) {
       if (busyRef.current) {
         aspectDirtyRef.current = true;
       } else {
@@ -546,21 +546,30 @@ export default function Reader({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
-      setVpSize({ w: el.clientWidth, h: el.clientHeight });
-    });
+    const readVp = () => {
+      const cs = getComputedStyle(el);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const w = Math.max(1, Math.floor(el.clientWidth - padX));
+      const h = Math.max(1, Math.floor(el.clientHeight - padY));
+      setVpSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    const ro = new ResizeObserver(readVp);
     ro.observe(el);
-    setVpSize({ w: el.clientWidth, h: el.clientHeight });
+    readVp();
     return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
     const el = spreadRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
-      if (el.offsetHeight > 0) setBaseH(el.offsetHeight);
-    });
+    const readBaseH = () => {
+      const h = Math.round(el.offsetHeight);
+      if (h > 0) setBaseH((prev) => (Math.abs(prev - h) < 1 ? prev : h));
+    };
+    const ro = new ResizeObserver(readBaseH);
     ro.observe(el);
+    readBaseH();
     return () => ro.disconnect();
   }, []);
 
@@ -680,13 +689,21 @@ export default function Reader({
           continue;
         }
         started = true;
+        failedPagesRef.current.delete(i);
         jobs.push(
           pendingRef.current.start(i, async () => {
             try {
               const p = await loadPage(i);
+              if (!p || !p.content || (p.isImage && p.content.trim().length === 0)) {
+                throw new Error("Trang trống sau khi kết xuất.");
+              }
+              failedPagesRef.current.delete(i);
               cacheRef.current.set(i, p);
-            } catch {
-              // Để trống, lần sau lật tới sẽ thử nạp lại.
+            } catch (err) {
+              // Không bao giờ cache trang lỗi/trắng là đã hoàn tất; ghi nhận
+              // lỗi để tự thử lại rồi hiện trạng thái "Thử lại" cho người đọc.
+              const msg = err instanceof Error ? err.message : String(err);
+              failedPagesRef.current.set(i, msg || "Không thể hiển thị trang này.");
             }
           }),
         );
@@ -799,24 +816,55 @@ export default function Reader({
     })();
   }, [cur, curSides.left, curSides.right, nextSpread, twoPage, rtl, total, ensure, decodeImages]);
 
+  const retryPage = useCallback(
+    (pageIndex: number) => {
+      cacheRef.current.delete(pageIndex);
+      decodedRef.current.delete(pageIndex);
+      failedPagesRef.current.delete(pageIndex);
+      setCacheVersion((v) => v + 1);
+      void (async () => {
+        try {
+          await ensure([pageIndex]);
+          const loaded = cacheRef.current.get(pageIndex);
+          if (loaded) await decodeImages([pageIndex], [loaded]);
+        } catch {
+          // Lỗi sẽ được ensure ghi vào failedPagesRef để hiện nút thử lại.
+        }
+      })();
+    },
+    [ensure, decodeImages],
+  );
+
   const retryStateRef = useRef({ cur: -1, count: 0 });
   useEffect(() => {
     if (retryStateRef.current.cur !== cur) {
       retryStateRef.current = { cur, count: 0 };
     }
     const t = setTimeout(() => {
-      const pages = [cur, cur + 1];
-      if (nextSpread !== null) pages.push(nextSpread, nextSpread + 1);
-      const missing = pages.filter(
+      const pages: number[] = [];
+      if (curSides.left !== null) pages.push(curSides.left);
+      if (curSides.right !== null) pages.push(curSides.right);
+      if (nextSpread !== null) {
+        const ns = spreadSides(nextSpread, twoPage, rtl, total);
+        if (ns.left !== null) pages.push(ns.left);
+        if (ns.right !== null) pages.push(ns.right);
+      }
+      const missing = [...new Set(pages)].filter(
         (p) => p >= 0 && p < total && !cacheRef.current.has(p) && !pendingRef.current.has(p),
       );
       if (missing.length > 0 && retryStateRef.current.count < 2) {
         retryStateRef.current.count++;
-        void ensure(missing);
+        void (async () => {
+          await ensure(missing);
+          await decodeImages(
+            missing,
+            missing.map((p) => cacheRef.current.get(p)),
+          );
+        })();
       }
-    }, 1500);
+    }, 650);
     return () => clearTimeout(t);
-  }, [cur, nextSpread, total, cacheVersion, ensure]);
+  }, [cur, curSides.left, curSides.right, nextSpread, twoPage, rtl, total, cacheVersion, ensure, decodeImages]);
 
   // Vẽ lại gạch chân + xóa đánh dấu tìm cũ mỗi khi đổi trang.
   useEffect(() => {
@@ -1983,32 +2031,67 @@ export default function Reader({
     forLeaf = false,
   ) => {
     if (!p) {
+      const failed = failedPagesRef.current.has(pageIndex) && !pendingRef.current.has(pageIndex);
+      if (failed) {
+        return (
+          <div key={pageIndex} className="page-face page-loading page-failed">
+            <span>Không hiển thị được trang {pageIndex + 1}.</span>
+            {!forLeaf && (
+              <button
+                type="button"
+                className="page-retry"
+                onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  retryPage(pageIndex);
+                }}
+              >
+                Thử lại
+              </button>
+            )}
+          </div>
+        );
+      }
       return <div key={pageIndex} className="page-face page-loading">Đang tải trang…</div>;
     }
     const directImgUrl = extractFullPageImageUrl(p);
     const cropActive = Boolean(directImgUrl) && hasCrop(crop);
-    const onImgError = p.isImage && p.fallback
-      ? (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const onImgError = forLeaf
+      ? undefined
+      : (e: React.SyntheticEvent<HTMLImageElement>) => {
           const img = e.currentTarget;
-          if (img.dataset.fallbackTried) return;
-          img.dataset.fallbackTried = "1";
-          void p
-            .fallback?.()
-            .then((dataUrl) => {
-              if (dataUrl) {
-                cacheRef.current.set(pageIndex, {
-                  ...p,
-                  content: dataUrl,
-                  fallback: undefined,
-                });
-                img.src = dataUrl;
-              }
-            })
-            .catch(() => {
-              // Fallback cũng lỗi thì effect thử lại sẽ nạp lại trang sau 1.5s.
-            });
-        }
-      : undefined;
+          if (p.isImage && p.fallback && !img.dataset.fallbackTried) {
+            img.dataset.fallbackTried = "1";
+            void p
+              .fallback()
+              .then((dataUrl) => {
+                if (dataUrl) {
+                  cacheRef.current.set(pageIndex, {
+                    ...p,
+                    content: dataUrl,
+                    fallback: undefined,
+                  });
+                  img.src = dataUrl;
+                  return;
+                }
+                cacheRef.current.delete(pageIndex);
+                failedPagesRef.current.set(pageIndex, "Không tải được ảnh trang.");
+                setCacheVersion((v) => v + 1);
+              })
+              .catch(() => {
+                cacheRef.current.delete(pageIndex);
+                failedPagesRef.current.set(pageIndex, "Không tải được ảnh trang.");
+                setCacheVersion((v) => v + 1);
+              });
+            return;
+          }
+          // Không giữ trang lỗi/trắng trong cache — chuyển sang trạng thái thử lại.
+          cacheRef.current.delete(pageIndex);
+          decodedRef.current.delete(pageIndex);
+          failedPagesRef.current.set(pageIndex, "Không tải được ảnh trang.");
+          setCacheVersion((v) => v + 1);
+        };
     const fullImgHtml = !directImgUrl && !p.isImage && isFullPageImageHtml(p.content);
     return (
       <div key={pageIndex} className="page-face" style={mirrored ? { transform: "scaleX(-1)" } : undefined}>
@@ -2020,7 +2103,11 @@ export default function Reader({
             alt={p.label}
             decoding="sync"
             draggable={false}
-            onLoad={(e) => noteAspect(pageIndex, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)}
+            onLoad={
+              forLeaf
+                ? undefined
+                : (e) => noteAspect(pageIndex, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)
+            }
             onError={onImgError}
             style={cropActive ? cropImgStyle(crop) : undefined}
           />
@@ -2301,10 +2388,16 @@ export default function Reader({
             {rtl ? " · RTL" : ""}
           </div>
         )}
-        <div className="spread-viewport" ref={viewportRef}>
+        <div
+          className={`spread-viewport${fit === "page" && !zoomedBeyondFit ? " fit-locked" : ""}`}
+          ref={viewportRef}
+        >
           <div
             className="spread-scaler"
-            style={{ width: naturalW * scale, height: Math.max(1, baseH * scale) }}
+            style={{
+              width: Math.max(1, Math.floor(naturalW * scale)),
+              height: Math.max(1, Math.floor(baseH * scale)),
+            }}
           >
             <div
               className={`spread theme-${pageTheme}${fontSans ? " font-sans" : ""}${useAspectSlots ? " img-book" : ""}`}

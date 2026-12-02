@@ -298,6 +298,11 @@ button.rtl-badge:hover:not(:disabled) {
   display: flex; align-items: flex-start;
   padding: 4px 8px;
 }
+/* Khi đang Fit toàn trang và không phóng to: khóa overflow để thanh cuộn
+   không thể bật-tắt liên tục theo ResizeObserver (tránh rung 15-20Hz trên Windows). */
+.spread-viewport.fit-locked {
+  overflow: hidden;
+}
 /* v0.3.7: scaler căn giữa bằng margin auto — KHÔNG dùng
    justify-content: center trên viewport (bẫy tràn flexbox: khi scaler
    rộng hơn viewport, phần tràn bên trái không cuộn tới được vì
@@ -523,6 +528,25 @@ button.dir-prompt-close:hover:not(:disabled) {
 .page-loading {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: #a3987f; font-size: 13px; background: #fdfcf8;
+}
+.page-loading.page-failed {
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+}
+.page-retry {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.page-retry:hover {
+  background: var(--accent-ink);
 }
 .spread.theme-paper .page-loading { background: #f1e5c8; color: #9a8a68; }
 .spread.theme-night .page-loading { background: #1c1a17; color: #7d7462; }
@@ -889,6 +913,18 @@ button.dir-prompt-close:hover:not(:disabled) {
 .loading-bar {
   flex: none; background: #fdf3e3; border-bottom: 1px solid #e8c98a;
   color: var(--ink2); font-size: 13px; padding: 8px 16px;
+}
+.error-bar {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: #fdeceb; border-bottom: 1px solid #e7b5b1;
+  color: #7c1f19; font-size: 13px; padding: 8px 16px;
+}
+.error-bar button {
+  flex: none; background: transparent; border: none; color: #7c1f19;
+  font-size: 14px; padding: 2px 6px; border-radius: 6px; cursor: pointer;
+}
+.error-bar button:hover {
+  background: rgba(124, 31, 25, 0.1);
 }
 .reader-error {
   flex: 1; display: flex; align-items: center; justify-content: center;

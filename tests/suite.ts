@@ -37,11 +37,17 @@ import { MenuSheet } from "../src/components/ReaderSheets";
 import {
   CoverCache,
   CoverQueue,
+  getCachedBookCover,
+  hasImageMagicBytes,
   loadEpubCover,
   loadMobiCover,
   loadPdfCover,
+  rememberBookCover,
+  shelfCoverCache,
   supportsLazyBookCover,
 } from "../src/lib/covers";
+import { isCanvasBlank } from "../src/lib/pdfUtils";
+import { buildLibraryItems, ShelfStateStore } from "../src/lib/shelfState";
 import {
   extractFullPageImageUrl,
   extractPageImageUrls,
@@ -55,6 +61,7 @@ import {
   curlArcControl,
   flipAxisTiltDeg,
   spreadVisualRect,
+  updateAspectMap,
 } from "../src/lib/layout";
 import {
   backFaceFactor,
@@ -74,8 +81,10 @@ import { isPageUrl, pageUrl, parsePageUrl } from "../src/lib/pageUrl";
 import { b64ToBytes, bytesToB64, sniffImageMime } from "../src/lib/files";
 import {
   mobiBodyHtml,
+  mobiCoverCandidates,
   palmdocDecompress,
   parseMobi,
+  parseMobiCoverHeader,
   parseMobiHeader,
   resolveMobiImageRecord,
   splitPages,
@@ -624,7 +633,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.17");
+    assert.equal(APP_VERSION, "0.3.18");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1017,14 +1026,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.17 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.18 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.17");
-    assert.equal(tauriCfg.version, "0.3.17");
-    assert.equal(APP_VERSION, "0.3.17");
+    assert.equal(pkg.version, "0.3.18");
+    assert.equal(tauriCfg.version, "0.3.18");
+    assert.equal(APP_VERSION, "0.3.18");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1205,6 +1214,316 @@ async function runAllTests() {
     assert.ok(coverHtml.includes("Hesman Tập 01.pdf"));
     assert.ok(coverHtml.includes("fmt-badge"));
     assert.ok(coverHtml.includes("#5d2320"));
+  });
+
+  // =========================================================================
+  // 8. v0.3.18 REGRESSION TESTS (PDF BLANK RETRY, MOBI COVERS & DEDUPE,
+  //    PERSISTENT COVER CACHE, PDF HEIGHT FIT, READING DIRECT OPEN,
+  //    MOBI ASPECT LOOP & SHELF SCROLL RESTORE)
+  // =========================================================================
+  await checkAsync("PDF blank-canvas detector & failed-render never cached as done (retry recovers)", async () => {
+    const makeMockCanvas = (fill: (data: Uint8ClampedArray, w: number, h: number) => void) => {
+      const w = 100;
+      const h = 100;
+      const data = new Uint8ClampedArray(w * h * 4);
+      fill(data, w, h);
+      return {
+        width: w,
+        height: h,
+        getContext: () => ({
+          getImageData: (_x: number, y: number, rw: number, rh: number) => ({
+            data: data.subarray(y * w * 4, (y + rh) * w * 4 + (rw - w) * 4),
+          }),
+        }),
+      } as unknown as HTMLCanvasElement;
+    };
+
+    const allWhite = makeMockCanvas((d) => d.fill(255));
+    const allTransparent = makeMockCanvas((d) => d.fill(0));
+    const drawnPage = makeMockCanvas((d, w) => {
+      d.fill(255);
+      // Paint a small dark text glyph in the middle
+      for (let y = 40; y < 55; y++) {
+        for (let x = 30; x < 70; x++) {
+          const i = (y * w + x) * 4;
+          d[i] = 20;
+          d[i + 1] = 20;
+          d[i + 2] = 20;
+          d[i + 3] = 255;
+        }
+      }
+    });
+
+    assert.equal(isCanvasBlank(allWhite), true);
+    assert.equal(isCanvasBlank(allTransparent), true);
+    assert.equal(isCanvasBlank(drawnPage), false);
+
+    // Simulate Reader.ensure contract: a failed/blank page throws and MUST NOT
+    // be stored in cache; a retry succeeds and populates cache.
+    const cache = new Map<number, { content: string; isImage: boolean }>();
+    const failed = new Map<number, string>();
+    let attempts = 0;
+    const flakyLoadPage = async (i: number) => {
+      attempts++;
+      if (attempts === 1) throw new Error("PDF_RENDER_BLANK");
+      return { content: `data:image/jpeg;base64,PAGE_${i}`, isImage: true };
+    };
+    const tryLoad = async (i: number) => {
+      if (cache.has(i)) return;
+      failed.delete(i);
+      try {
+        const p = await flakyLoadPage(i);
+        if (!p.content) throw new Error("EMPTY");
+        cache.set(i, p);
+      } catch (e) {
+        failed.set(i, e instanceof Error ? e.message : String(e));
+      }
+    };
+    await tryLoad(7);
+    assert.equal(cache.has(7), false, "Blank/failed PDF render must never be cached as done");
+    assert.equal(failed.get(7), "PDF_RENDER_BLANK");
+    await tryLoad(7);
+    assert.equal(cache.has(7), true, "Retry after blank PDF render must succeed and cache");
+    assert.equal(failed.has(7), false);
+    assert.equal(attempts, 2);
+  });
+
+  await checkAsync("MOBI cover magic-byte probing (HUFF header, skipping non-image records, null when absent)", async () => {
+    assert.equal(hasImageMagicBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), true); // JPEG
+    assert.equal(hasImageMagicBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), true); // PNG
+    assert.equal(hasImageMagicBytes(new Uint8Array([0x47, 0x49, 0x46, 0x38])), true); // GIF
+    assert.equal(hasImageMagicBytes(new TextEncoder().encode("RESC00001234")), false); // non-image
+
+    // Build a HUFF/CDIC MOBI header (compression = 17480) with EXTH 201 cover offset = 1
+    // (record 2 is RESC metadata, record 3 is real JPEG).
+    const exthRec = new Uint8Array(12 + 12);
+    const ev = new DataView(exthRec.buffer);
+    exthRec.set(new TextEncoder().encode("EXTH"), 0);
+    ev.setUint32(4, exthRec.length, false);
+    ev.setUint32(8, 1, false);
+    ev.setUint32(12, 201, false); // CoverOffset
+    ev.setUint32(16, 12, false);
+    ev.setUint32(20, 1, false); // firstImageIndex + 1
+
+    const mobiHdrLen = 112;
+    const r0 = new Uint8Array(16 + mobiHdrLen + exthRec.length);
+    const rv = new DataView(r0.buffer);
+    rv.setUint16(0, 17480, false); // HUFF/CDIC
+    rv.setUint16(8, 1, false);
+    rv.setUint16(10, 4096, false);
+    r0.set(new TextEncoder().encode("MOBI"), 16);
+    rv.setUint32(20, mobiHdrLen, false);
+    rv.setUint32(108, 2, false); // firstImageIndex = 2
+    rv.setUint32(128, 0x40, false); // EXTH flag
+    r0.set(exthRec, 16 + mobiHdrLen);
+
+    const coverInfo = parseMobiCoverHeader(r0);
+    assert.ok(coverInfo !== null);
+    assert.equal(coverInfo.firstImageIndex, 2);
+    assert.equal(coverInfo.coverOffset, 1);
+    assert.deepEqual(mobiCoverCandidates(coverInfo, 5).slice(0, 2), [3, 2]);
+
+    // Build full PDB with: rec0 (header), rec1 (text), rec2 (RESC), rec3 (JPEG >= 256B)
+    const rec1 = new Uint8Array(64);
+    const rec2 = new Uint8Array(512);
+    rec2.set(new TextEncoder().encode("RESC"), 0);
+    const rec3 = new Uint8Array(512);
+    rec3.set(FAKE_JPEG, 0);
+    const recs = [r0, rec1, rec2, rec3];
+    const headLen = 78 + recs.length * 8;
+    const totalLen = headLen + recs.reduce((s, x) => s + x.length, 0);
+    const pdb = new Uint8Array(totalLen);
+    pdb.set(new TextEncoder().encode("BOOKMOBI"), 60);
+    const pv = new DataView(pdb.buffer);
+    pv.setUint16(76, recs.length, false);
+    let cursor = headLen;
+    for (let i = 0; i < recs.length; i++) {
+      pv.setUint32(78 + i * 8, cursor, false);
+      pdb.set(recs[i]!, cursor);
+      cursor += recs[i]!.length;
+    }
+    const readMock = async (_p: string, off: number, len: number) =>
+      bytesToB64(pdb.slice(off, Math.min(pdb.length, off + len)));
+
+    const foundCover = await loadMobiCover("E:\\Books\\HuffWithCover.mobi", pdb.length, readMock);
+    assert.ok(foundCover !== null && foundCover.includes("HuffWithCover.mobi/"));
+
+    // Text-only MOBI with zero image records must cleanly return null (placeholder)
+    const noImgR0 = new Uint8Array(128);
+    const nrv = new DataView(noImgR0.buffer);
+    nrv.setUint16(0, 2, false);
+    noImgR0.set(new TextEncoder().encode("MOBI"), 16);
+    nrv.setUint32(20, 112, false);
+    nrv.setUint32(108, 0xffffffff, false); // no images
+    const noImgHead = 78 + 2 * 8;
+    const noImgPdb = new Uint8Array(noImgHead + noImgR0.length + 64);
+    noImgPdb.set(new TextEncoder().encode("BOOKMOBI"), 60);
+    const npv = new DataView(noImgPdb.buffer);
+    npv.setUint16(76, 2, false);
+    npv.setUint32(78, noImgHead, false);
+    npv.setUint32(86, noImgHead + noImgR0.length, false);
+    noImgPdb.set(noImgR0, noImgHead);
+    const noCover = await loadMobiCover(
+      "E:\\Books\\TextOnly.mobi",
+      noImgPdb.length,
+      async (_p, off, len) => bytesToB64(noImgPdb.slice(off, Math.min(noImgPdb.length, off + len))),
+    );
+    assert.equal(noCover, null);
+  });
+
+  check("Shelf dedupe, reading-filter direct local attach, persistent cover cache & scroll restore", () => {
+    const localBooks = [
+      {
+        id: "local:br01",
+        name: "Battle-Royale_vol01.mobi",
+        path: "E:\\Books\\Battle-Royale_vol01.mobi",
+        format: "mobi",
+        size: 80 * 1024 * 1024,
+        modified: 1700000000,
+      },
+      // Duplicate with different Windows path casing/separators
+      {
+        id: "local:br01-dup",
+        name: "Battle-Royale_vol01.mobi",
+        path: "e:/books/battle-royale_vol01.mobi",
+        format: "mobi",
+        size: 80 * 1024 * 1024,
+        modified: 1700000000,
+      },
+    ];
+    const history = [
+      {
+        id: "local:br01",
+        source: "local" as const,
+        title: "Battle-Royale_vol01",
+        format: "mobi",
+        path: "E:\\Books\\Battle-Royale_vol01.mobi",
+        telegram_file_id: null,
+        telegram_msg_id: null,
+        total_pages: 195,
+        current_page: 21,
+        percent: 11,
+        last_read: 1700001000,
+        status: "reading",
+        file_exists: true,
+      },
+      // Telegram history entry for the same book (must NOT duplicate on shelf!)
+      {
+        id: "tg:999:1",
+        source: "telegram" as const,
+        title: "Battle-Royale_vol01",
+        format: "mobi",
+        path: null,
+        telegram_file_id: "999",
+        telegram_msg_id: 1,
+        total_pages: 195,
+        current_page: 5,
+        percent: 3,
+        last_read: 1700000500,
+        status: "reading",
+        file_exists: false,
+      },
+    ];
+
+    const allItems = buildLibraryItems({ localBooks, history, opdsPaths: [], filter: "all", query: "" });
+    assert.equal(allItems.length, 1, "Battle-Royale_vol01 must appear ONCE on the shelf, not twice");
+    assert.equal(allItems[0]?.local?.path, "E:\\Books\\Battle-Royale_vol01.mobi");
+
+    // "Đang đọc dở" filter must attach matching local BookMeta directly so clicking opens directly
+    const readingItems = buildLibraryItems({ localBooks, history, opdsPaths: [], filter: "reading", query: "" });
+    assert.equal(readingItems.length, 1);
+    assert.ok(readingItems[0]?.local, "Reading-filter card must carry local BookMeta directly");
+    assert.equal(readingItems[0]?.local?.path, "E:\\Books\\Battle-Royale_vol01.mobi");
+    assert.equal(readingItems[0]?.size, 80 * 1024 * 1024);
+    assert.equal(readingItems[0]?.history?.current_page, 21);
+
+    // Persistent module-level cover cache survives Library unmount/remount
+    rememberBookCover("pdf", "E:\\Hesman\\T01.pdf", "data:image/jpeg;base64,CACHED_COVER");
+    assert.equal(
+      getCachedBookCover("pdf", "e:/hesman/t01.pdf"),
+      "data:image/jpeg;base64,CACHED_COVER",
+    );
+    assert.ok(shelfCoverCache.size >= 1);
+    // BookCover SSR renders cached <img> immediately on remount (zero reload from scratch)
+    const remountHtml = renderToStaticMarkup(
+      React.createElement(BookCover, {
+        title: "T01.pdf",
+        format: "pdf",
+        path: "E:\\Hesman\\T01.pdf",
+        size: 22 * 1024 * 1024,
+      }),
+    );
+    assert.ok(remountHtml.includes("data:image/jpeg;base64,CACHED_COVER"));
+
+    // Shelf scroll position store saves & restores per filter across navigation
+    const store = new ShelfStateStore();
+    store.setFilter("all");
+    store.setScroll("all", 1420);
+    store.setFilter("reading");
+    store.setScroll("reading", 260);
+    assert.equal(store.getFilter(), "reading");
+    assert.equal(store.getScroll("reading"), 260);
+    assert.equal(store.getScroll("all"), 1420);
+  });
+
+  check("PDF bottom-clipping layout fix & MOBI aspect-loop stability", () => {
+    // When viewport height (500px) is shorter than layout baseH (560px),
+    // fit-page MUST shrink scale so scalerH <= vpH (no clipped bottom line!).
+    const shortVp = computeSpreadLayout({
+      vpW: 1200,
+      vpH: 500,
+      baseH: 560,
+      leftAspect: 0.707,
+      rightAspect: 0.707,
+      twoPage: true,
+      useAspectSlots: true,
+      fit: "page",
+      zoom: 1,
+    });
+    assert.ok(shortVp.scalerH <= 500, `Expected scalerH <= 500, got ${shortVp.scalerH}`);
+    assert.equal(shortVp.fitsHeight, true);
+    assert.equal(shortVp.scrollY, 0);
+
+    // Aspect map updates ONCE per page; repeated identical / sub-epsilon onLoad
+    // notifications never trigger a re-render/layout loop.
+    const aspects = new Map<number, number>();
+    let renders = 0;
+    for (let i = 0; i < 20; i++) {
+      if (updateAspectMap(aspects, 19, 800, 1200)) renders++;
+    }
+    assert.equal(renders, 1, "Identical image loads must trigger aspect update exactly once");
+    assert.equal(updateAspectMap(aspects, 19, 800.01, 1200), false);
+    assert.equal(updateAspectMap(aspects, 19, 900, 1200), true);
+
+    // Reader SSR uses .spread-viewport.fit-locked in fit-page mode to prevent
+    // Windows scrollbar ResizeObserver oscillation on tap.
+    const noop = () => {};
+    const mobiHtml = renderToStaticMarkup(
+      React.createElement(Reader, {
+        title: "Battle Royale",
+        bookId: "local:br",
+        format: "mobi",
+        total: 4,
+        initialPages: [
+          { isImage: false, label: "Trang 1", content: '<img src="mio-page://mobi/BR.mobi/100-5000"/>' },
+          { isImage: false, label: "Trang 2", content: '<img src="mio-page://mobi/BR.mobi/5100-5000"/>' },
+        ],
+        loadPage: async (i) => ({
+          isImage: false,
+          label: `Trang ${i + 1}`,
+          content: `<img src="mio-page://mobi/BR.mobi/${100 + i * 5000}-5000"/>`,
+        }),
+        startPage: 0,
+        rtl: true,
+        onProgress: noop,
+        onClose: noop,
+        searchApi: { search: null },
+        thumbApi: { thumb: null },
+        jumpRequest: null,
+        onOpenStats: noop,
+      }),
+    );
+    assert.ok(mobiHtml.includes("spread-viewport fit-locked"));
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);

@@ -10,7 +10,10 @@ import type { ReaderPage } from "../components/Reader";
 import type { PdfRect, SearchResult } from "../types";
 import { api } from "./api";
 import { b64ToBytes } from "./files";
+import { isCanvasBlank } from "./pdfUtils";
 import { makeSnippet, matchRects, type TextSegment } from "./search";
+
+export { isCanvasBlank };
 
 let workerReady = false;
 
@@ -130,16 +133,23 @@ class TauriRangeTransport extends PDFDataRangeTransport {
     const key = `${begin}-${end}`;
     if (this.inflight.has(key)) return;
     this.inflight.add(key);
-    void this.fetchRange(begin, end)
-      .then((chunk) => {
-        this.inflight.delete(key);
-        this.onDataRange(begin, chunk);
-      })
-      .catch(() => {
-        this.inflight.delete(key);
-        // chunk null = báo cho pdf.js biết đoạn này lỗi, nó sẽ dừng gọn.
-        this.onDataRange(begin, null);
-      });
+    const attempt = (retriesLeft: number): void => {
+      void this.fetchRange(begin, end)
+        .then((chunk) => {
+          this.inflight.delete(key);
+          this.onDataRange(begin, chunk);
+        })
+        .catch(() => {
+          if (retriesLeft > 0) {
+            setTimeout(() => attempt(retriesLeft - 1), 60);
+            return;
+          }
+          this.inflight.delete(key);
+          // chunk null = báo cho pdf.js biết đoạn này lỗi sau khi đã thử lại.
+          this.onDataRange(begin, null);
+        });
+    };
+    attempt(1);
   }
 }
 
@@ -205,15 +215,28 @@ export async function openPdf(
     throw e;
   }
 
-  // Cache trang đã render gần đây (tối đa 12 trang) để lật lại không
-  // render lại; quá thì xóa trang cũ nhất, RAM luôn có trần.
+  // Cache trang đã render THÀNH CÔNG gần đây (tối đa 16 trang). Trang lỗi
+  // hoặc render trắng xóa bất thường KHÔNG BAO GIỜ được đưa vào cache.
   const cache = new Map<number, ReaderPage>();
-  const renderPage = async (i: number, highlightRects?: PdfRect[]): Promise<ReaderPage> => {
+  // Hàng đợi tuần tự hóa render trong cùng 1 tài liệu PDF (concurrency = 1):
+  // pdf.js dùng chung commonObjs (font/ảnh) giữa các trang; chạy nhiều
+  // page.render() song song kèm page.cleanup() dễ xóa nhầm tài nguyên font/ảnh
+  // của trang khác đang vẽ dở gây trang trắng xóa (lỗi v0.3.17 trên PDF 484 trang).
+  let renderChain: Promise<unknown> = Promise.resolve();
+  const enqueueRender = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = renderChain.then(fn, fn);
+    renderChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const renderPageOnce = async (
+    i: number,
+    highlightRects?: PdfRect[],
+  ): Promise<{ rp: ReaderPage; blank: boolean; hasContent: boolean }> => {
     const highlighted = !!highlightRects && highlightRects.length > 0;
-    if (!highlighted) {
-      const hit = cache.get(i);
-      if (hit) return hit;
-    }
     const page = await doc.getPage(i + 1);
     const v1 = page.getViewport({ scale: 1 });
     const scale = Math.min(2, 1600 / Math.max(1, v1.width));
@@ -222,47 +245,100 @@ export async function openPdf(
       Math.max(1, Math.floor(viewport.width)),
       Math.max(1, Math.floor(viewport.height)),
     );
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
     await page.render({ canvas, viewport }).promise;
-    page.cleanup();
-    if (highlighted) {
+    const blank = isCanvasBlank(canvas);
+    let hasContent = !blank;
+    if (blank) {
+      try {
+        const tc = await page.getTextContent();
+        if (tc.items.some((it) => "str" in it && Boolean(it.str.trim()))) {
+          hasContent = true;
+        } else {
+          const ops = await page.getOperatorList();
+          // Trang chỉ có lệnh khung/nền thường có <= 8 ops; nhiều hơn nghĩa là có hình/nét vẽ.
+          hasContent = ops.fnArray.length > 8;
+        }
+      } catch {
+        hasContent = true;
+      }
+    }
+    if (highlighted && ctx) {
       // Vẽ nền vàng lên đúng hộp chữ khớp (rects ở hệ scale 1 -> nhân scale).
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.fillStyle = "rgba(255, 224, 102, 0.55)";
-        for (const r of highlightRects) {
-          ctx.fillRect(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+      ctx.fillStyle = "rgba(255, 224, 102, 0.55)";
+      for (const r of highlightRects) {
+        ctx.fillRect(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+      }
+    }
+    const content = canvas.toDataURL("image/jpeg", 0.85);
+    if (!content || !content.startsWith("data:image/") || content.length < 64) {
+      throw new Error("PDF_RENDER_EMPTY");
+    }
+    return {
+      rp: {
+        content,
+        isImage: true,
+        label: `Trang ${i + 1}`,
+      },
+      blank,
+      hasContent,
+    };
+  };
+
+  const renderPage = async (i: number, highlightRects?: PdfRect[]): Promise<ReaderPage> => {
+    const highlighted = !!highlightRects && highlightRects.length > 0;
+    if (!highlighted) {
+      const hit = cache.get(i);
+      if (hit) return hit;
+    }
+    return enqueueRender(async () => {
+      if (!highlighted) {
+        const hit = cache.get(i);
+        if (hit) return hit;
+      }
+      let res = await renderPageOnce(i, highlightRects);
+      if (res.blank && res.hasContent) {
+        // Trang có nội dung thật nhưng canvas trắng xóa: thử vẽ lại 1 lần sạch sẽ.
+        await new Promise((r) => setTimeout(r, 40));
+        res = await renderPageOnce(i, highlightRects);
+        if (res.blank && res.hasContent) {
+          throw new Error("PDF_RENDER_BLANK");
         }
       }
-    }
-    const rp: ReaderPage = {
-      content: canvas.toDataURL("image/jpeg", 0.85),
-      isImage: true,
-      label: `Trang ${i + 1}`,
-    };
-    if (!highlighted) {
-      cache.set(i, rp);
-      if (cache.size > 12) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
+      if (!highlighted) {
+        cache.set(i, res.rp);
+        if (cache.size > 16) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
       }
-    }
-    return rp;
+      return res.rp;
+    });
   };
 
   /** Thumbnail nhỏ cho lưới trang: render thẳng ở scale thấp, không qua cache trang lớn. */
-  const renderThumb = async (i: number): Promise<string> => {
-    const page = await doc.getPage(i + 1);
-    const v1 = page.getViewport({ scale: 1 });
-    const scale = Math.min(0.5, 240 / Math.max(1, v1.width));
-    const viewport = page.getViewport({ scale });
-    const canvas = makeCanvas(
-      Math.max(1, Math.floor(viewport.width)),
-      Math.max(1, Math.floor(viewport.height)),
-    );
-    await page.render({ canvas, viewport }).promise;
-    page.cleanup();
-    return canvas.toDataURL("image/jpeg", 0.7);
-  };
+  const renderThumb = async (i: number): Promise<string> =>
+    enqueueRender(async () => {
+      const page = await doc.getPage(i + 1);
+      const v1 = page.getViewport({ scale: 1 });
+      const scale = Math.min(0.5, 240 / Math.max(1, v1.width));
+      const viewport = page.getViewport({ scale });
+      const canvas = makeCanvas(
+        Math.max(1, Math.floor(viewport.width)),
+        Math.max(1, Math.floor(viewport.height)),
+      );
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      await page.render({ canvas, viewport }).promise;
+      return canvas.toDataURL("image/jpeg", 0.7);
+    });
 
   /**
    * Tìm chữ trong toàn bộ PDF: đọc text từng trang qua getTextContent,
