@@ -57,6 +57,12 @@ import {
 } from "../src/lib/shelfState";
 import { buildProgressEntry, progressMetaOf } from "../src/lib/progress";
 import {
+  resolveBookSettings,
+  settingsKeyForMeta,
+  shouldSaveProgressOnOpen,
+  siblingRtl,
+} from "../src/lib/bookSettings";
+import {
   extractFullPageImageUrl,
   extractPageImageUrls,
   isFullPageImageHtml,
@@ -641,7 +647,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.19");
+    assert.equal(APP_VERSION, "0.3.20");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -916,6 +922,7 @@ async function runAllTests() {
       React.createElement(Reader, {
         title: "Battle Royale Vol 01",
         bookId: "local:test-br",
+        settingsKey: "e:/truyen/test",
         format: "mobi",
         total: mangaPages.length,
         initialPages: mangaPages,
@@ -955,6 +962,7 @@ async function runAllTests() {
       React.createElement(Reader, {
         title: "Tiểu thuyết MOBI",
         bookId: "local:test-novel",
+        settingsKey: "e:/truyen/test",
         format: "mobi",
         total: novelPages.length,
         initialPages: novelPages,
@@ -1034,14 +1042,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.19 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.20 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.19");
-    assert.equal(tauriCfg.version, "0.3.19");
-    assert.equal(APP_VERSION, "0.3.19");
+    assert.equal(pkg.version, "0.3.20");
+    assert.equal(tauriCfg.version, "0.3.20");
+    assert.equal(APP_VERSION, "0.3.20");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1510,6 +1518,7 @@ async function runAllTests() {
       React.createElement(Reader, {
         title: "Battle Royale",
         bookId: "local:br",
+        settingsKey: "e:/truyen/test",
         format: "mobi",
         total: 4,
         initialPages: [
@@ -1662,6 +1671,118 @@ async function runAllTests() {
       0,
     );
     assert.equal(resolveResumePage(meta, []), 0);
+  });
+
+  // v0.3.20 — mở từ kệ không về trang 0, mở sách không ghi đè tiến độ.
+  check("v0.3.20 open never overwrites reading progress with page 0", () => {
+    const reading = { current_page: 9, status: "reading" };
+    // Mở ở trang 0 khi đang đọc dở trang 10 -> KHÔNG lưu (chốt an toàn).
+    assert.equal(shouldSaveProgressOnOpen(0, reading), false);
+    // Mở đúng trang đang đọc -> lưu bình thường.
+    assert.equal(shouldSaveProgressOnOpen(9, reading), true);
+    // Chưa từng đọc -> lưu trang 0 tạo lịch sử.
+    assert.equal(shouldSaveProgressOnOpen(0, undefined), true);
+    // Đọc xong mở lại từ đầu -> lưu (đọc lại).
+    assert.equal(
+      shouldSaveProgressOnOpen(0, { current_page: 173, status: "done" }),
+      true,
+    );
+    // Đang ở trang 0 thật -> lưu không hại gì.
+    assert.equal(
+      shouldSaveProgressOnOpen(0, { current_page: 0, status: "reading" }),
+      true,
+    );
+  });
+
+  // v0.3.20 — chiều đọc nhớ theo đường dẫn chuẩn hóa + kế thừa cùng thư mục.
+  check("v0.3.20 direction remembered across entry points and series", () => {
+    const vol02 = {
+      id: "local:x",
+      path: "E:\\Truyen\\Battle-Royale_vol02.mobi",
+      name: "Battle-Royale_vol02.mobi",
+      format: "mobi",
+      size: 100,
+      modified: 0,
+    };
+    const key = settingsKeyForMeta(vol02);
+    // Cùng cuốn, chuỗi path lệch dấu gạch/hoa-thường -> cùng khóa.
+    assert.equal(
+      settingsKeyForMeta({ ...vol02, path: "e:/truyen/battle-royale_vol02.mobi" }),
+      key,
+    );
+    const storedVol01 = [
+      {
+        key: "e:/truyen/battle-royale_vol01.mobi",
+        settings: JSON.stringify({ rtl: false, twoPage: true }),
+      },
+    ];
+    // vol02 chưa chọn: kế thừa chiều của vol01 cùng thư mục, không hỏi.
+    const inherited = resolveBookSettings({
+      key,
+      stored: storedVol01,
+      legacy: [],
+      metadataRtl: null,
+    });
+    assert.equal(inherited.rtlSource, "sibling");
+    assert.equal(inherited.settings?.rtl, false);
+    // Đã chọn cho chính vol02 (lưu ở bảng mới) -> dùng lựa chọn đó.
+    const saved = resolveBookSettings({
+      key,
+      stored: [
+        ...storedVol01,
+        { key, settings: JSON.stringify({ rtl: true }) },
+      ],
+      legacy: [],
+      metadataRtl: null,
+    });
+    assert.equal(saved.rtlSource, "saved");
+    assert.equal(saved.settings?.rtl, true);
+    // Cài đặt cũ trong history.settings khớp đường dẫn (path gốc có gạch
+    // ngược) vẫn nhặt lại được.
+    const legacyHit = resolveBookSettings({
+      key,
+      stored: [],
+      legacy: [
+        {
+          key: "E:\\Truyen\\Battle-Royale_vol02.mobi",
+          settings: JSON.stringify({ rtl: false }),
+        },
+      ],
+      metadataRtl: null,
+    });
+    assert.equal(legacyHit.rtlSource, "saved");
+    assert.equal(legacyHit.settings?.rtl, false);
+    // Cờ metadata thắng kế thừa cùng thư mục; lựa chọn đã lưu thắng metadata.
+    const meta = resolveBookSettings({
+      key,
+      stored: storedVol01,
+      legacy: [],
+      metadataRtl: true,
+    });
+    assert.equal(meta.rtlSource, "metadata");
+    assert.equal(meta.settings?.rtl, true);
+    // Không có gì cả -> hỏi đúng 1 lần (settings không có rtl).
+    const ask = resolveBookSettings({
+      key,
+      stored: [],
+      legacy: [],
+      metadataRtl: null,
+    });
+    assert.equal(ask.rtlSource, "ask");
+    assert.equal(ask.settings?.rtl, undefined);
+    // Cuốn khác thư mục không kế thừa.
+    assert.equal(
+      siblingRtl(
+        [
+          {
+            key: "e:/khac/battle-royale_vol01.mobi",
+            settings: JSON.stringify({ rtl: true }),
+          },
+        ],
+        key,
+      ),
+      undefined,
+    );
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
