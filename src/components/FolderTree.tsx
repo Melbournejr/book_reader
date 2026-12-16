@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
-import type { BookMeta, FolderEntry } from "../types";
+import type { BookMeta, FolderEntry, HistoryEntry } from "../types";
+import { historyForLocalBook, normProgress01 } from "../lib/shelfState";
 
 /**
  * Màn "Thư mục" (v0.3.3): duyệt thư mục truyện theo từng tầng như cây
@@ -23,10 +24,13 @@ function baseName(p: string): string {
 
 export default function FolderTree({
   root,
+  history,
   onPickFolder,
   onOpenLocal,
 }: {
   root: string | null;
+  /** Lịch sử đọc để hiện tiến độ từng truyện trong thư mục (v0.3.19). */
+  history: HistoryEntry[];
   onPickFolder: () => void;
   onOpenLocal: (meta: BookMeta) => void;
 }) {
@@ -159,19 +163,37 @@ export default function FolderTree({
           {books.length > 0 && (
             <div className="ft-group">Sách · {books.length}</div>
           )}
-          {books.map((b) => (
-            <button
-              key={b.path}
-              className="ft-row ft-book"
-              onClick={() => b.meta && onOpenLocal(b.meta)}
-            >
-              <span className="ft-badge">{(b.meta?.format ?? "?").toUpperCase()}</span>
-              <span className="ft-name">{b.name}</span>
-              <span className="ft-size">
-                {b.meta ? formatSize(b.meta.size) : ""}
-              </span>
-            </button>
-          ))}
+          {books.map((b) => {
+            const h = b.meta ? historyForLocalBook(b.meta, history) : undefined;
+            const pct = h ? Math.round(normProgress01(h.percent) * 100) : 0;
+            const showProgress =
+              !!h && (h.status === "done" || h.current_page > 0 || pct > 0);
+            return (
+              <button
+                key={b.path}
+                className="ft-row ft-book"
+                onClick={() => b.meta && onOpenLocal(b.meta)}
+              >
+                <span className="ft-badge">{(b.meta?.format ?? "?").toUpperCase()}</span>
+                <span className="ft-name">{b.name}</span>
+                {showProgress ? (
+                  <span className="ft-progress">
+                    <span className="ft-progress-label">
+                      {h!.status === "done"
+                        ? "Đã đọc xong"
+                        : `Đang đọc · ${pct}%`}
+                    </span>
+                    <span className="ft-progress-bar">
+                      <i style={{ width: `${h!.status === "done" ? 100 : pct}%` }} />
+                    </span>
+                  </span>
+                ) : null}
+                <span className="ft-size">
+                  {b.meta ? formatSize(b.meta.size) : ""}
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

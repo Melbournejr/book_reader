@@ -223,8 +223,10 @@ export default function Library({
     // Nếu đã ghép được BookMeta local trên kệ, mở trực tiếp luôn (không đi vòng
     // qua onResume -> fileMetadata), giữ nguyên trang đang đọc khi mở từ "Đang đọc dở".
     if (it.local) {
-      const startPage = filter === "reading" ? (it.history?.current_page ?? 0) : 0;
-      onOpenLocal(it.local, startPage);
+      // v0.3.19: mở từ mục lọc nào cũng vào đúng trang đang đọc dở
+      // (openLocal tự tra lịch sử); trước đây ngoài "Đang đọc dở" luôn
+      // về trang 0 và ghi đè mất tiến độ.
+      onOpenLocal(it.local);
       return;
     }
     if (it.history && !it.history.file_exists && it.source === "local") {
