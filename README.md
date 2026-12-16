@@ -196,6 +196,27 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.20 — mở từ kệ giữ đúng trang, chiều đọc nhớ hẳn + kế thừa cùng bộ (16/12/2026)
+Thiện test v0.3.19: bìa + thư mục đã đúng, nhưng mở từ kệ/Đang đọc dở vẫn
+về trang 0 (chỗ nối còn sót `startPage ?? 0`, tiến độ vol02 bị ghi đè
+10/174 → 1/174) và hộp hỏi chiều đọc hiện lại mỗi lần mở.
+- Bỏ `?? 0`: mở từ kệ vào đúng trang đang đọc như thư mục. Chốt an toàn:
+  mở sách ở trang 0 không bao giờ ghi đè tiến độ đang đọc dở, chỉ lật
+  trang/đóng sách mới lưu.
+- Mã cuốn tính từ đường dẫn chuẩn hóa (thống nhất dấu gạch/hoa-thường),
+  DB cũ tự di trú gộp các dòng lịch sử bị tách của cùng một cuốn, giữ
+  dòng đọc gần nhất + cài đặt cũ, chuyển bookmarks/highlights/phiên đọc.
+- Cài đặt riêng từng cuốn chuyển sang bảng book_settings khóa theo đường
+  dẫn chuẩn hóa, lưu upsert không lưu hụt; cài đặt cũ trong
+  history.settings vẫn nhặt lại theo đường dẫn.
+- Chiều đọc: lựa chọn đã lưu > cờ metadata trong file (EPUB
+  page-progression-direction, CBZ ComicInfo Manga) > kế thừa cuốn cùng
+  thư mục (vol01 -> vol02) > hỏi đúng 1 lần rồi nhớ.
+- Đã kiểm ở đây: typecheck/build sạch, test 29/29 nhóm (thêm 2 nhóm
+  v0.3.20), SQL di trú + upsert kiểm bằng sqlite thật. Chưa kiểm được:
+  cargo/WebView2/file thật trên VM — cửa cuối là build GitHub Actions +
+  Thiện test trên máy thật.
+
 ### v0.3.19 — Đọc tiếp hết nhảy sang Nguồn sách, lịch sử có bìa, thư mục hiện % (16/12/2026)
 Thiện báo 3 lỗi trên v0.3.18 (thư viện 563 cuốn, Battle-Royale_vol02 MOBI
 trang 10/174): bấm Đọc tiếp nhảy ra Nguồn sách; lịch sử không có bìa; vào
