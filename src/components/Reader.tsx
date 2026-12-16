@@ -150,6 +150,8 @@ export interface JumpRequest {
 interface Props {
   title: string;
   bookId: string;
+  /** Khóa lưu cài đặt riêng cuốn này: đường dẫn chuẩn hóa (v0.3.20). */
+  settingsKey: string;
   format: string; // cbz | cbr | epub | pdf | mobi
   total: number;
   /** Mảng thưa: trang nào đã nạp thì có sẵn, chưa nạp là null. */
@@ -194,6 +196,7 @@ const clampZoom = (z: number) => Math.min(3, Math.max(0.5, Math.round(z * 100) /
 export default function Reader({
   title,
   bookId,
+  settingsKey,
   format,
   total,
   initialPages,
@@ -626,8 +629,8 @@ export default function Reader({
   const persistSettingsNow = useCallback(
     (overrides: Partial<ReaderSettings> = {}) => {
       void api
-        .historySettingsSave(
-          bookId,
+        .bookSettingsSave(
+          settingsKey,
           JSON.stringify({
             zoom,
             fit,
@@ -643,7 +646,7 @@ export default function Reader({
         )
         .catch(() => {});
     },
-    [bookId, zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme],
+    [settingsKey, zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme],
   );
 
   useEffect(() => {
