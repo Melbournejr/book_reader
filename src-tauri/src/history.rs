@@ -95,11 +95,19 @@ pub fn save(db_path: &Path, e: HistorySave) -> Result<(), String> {
          ON CONFLICT(id) DO UPDATE SET
             current_page = excluded.current_page,
             total_pages = excluded.total_pages,
-            chapter = excluded.chapter,
+            chapter = COALESCE(excluded.chapter, history.chapter),
             percent = excluded.percent,
             last_read = excluded.last_read,
             status = excluded.status,
-            path = excluded.path",
+            -- v0.3.19: không bao giờ ghi đè metadata đã có bằng NULL/rỗng
+            -- (lỗi cũ: lưu tiến độ lúc lật trang ghi path=NULL, mất đường
+            -- dẫn -> Đọc tiếp nhảy sang Nguồn sách, lịch sử mất bìa).
+            source = COALESCE(NULLIF(excluded.source, ''), history.source),
+            title = COALESCE(NULLIF(excluded.title, ''), history.title),
+            format = COALESCE(NULLIF(excluded.format, ''), history.format),
+            path = COALESCE(excluded.path, history.path),
+            telegram_file_id = COALESCE(excluded.telegram_file_id, history.telegram_file_id),
+            telegram_msg_id = COALESCE(excluded.telegram_msg_id, history.telegram_msg_id)",
         rusqlite::params![
             e.id, e.source, e.path, e.telegram_file_id, e.telegram_msg_id, e.title, e.format,
             e.current_page, e.total_pages, e.chapter, e.percent, e.last_read, e.status
