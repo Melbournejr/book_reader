@@ -196,6 +196,31 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.19 — Đọc tiếp hết nhảy sang Nguồn sách, lịch sử có bìa, thư mục hiện % (16/12/2026)
+Thiện báo 3 lỗi trên v0.3.18 (thư viện 563 cuốn, Battle-Royale_vol02 MOBI
+trang 10/174): bấm Đọc tiếp nhảy ra Nguồn sách; lịch sử không có bìa; vào
+thư mục chứa truyện không thấy đang đọc bao nhiêu %. Antigravity mất gói
+Pro nên Mio sửa trực tiếp trên google-build theo kế hoạch Thiện duyệt.
+- **Lỗi 1+2 cùng một gốc:** lưu tiến độ lúc lật trang ghi `path=NULL` đè
+  mất đường dẫn trong DB (MOBI mở với refreshUi=false, historyRef bị render
+  ghi đè, save extra={} không tìm thấy entry). Mất path thì resume() rẽ
+  sang Nguồn sách và BookCover hiện placeholder. Sửa: cache metadata sách
+  độc lập với render + gộp extra>cache>entry cũ (`src/lib/progress.ts`),
+  Rust history save dùng COALESCE không ghi đè metadata bằng NULL, resume()
+  chỉ sách Telegram mới sang Nguồn sách (local mất path thì khớp file trên
+  máy mở luôn), và tự vá path cho bản ghi cũ đã hỏng giữ nguyên trang.
+- **Lỗi 3:** FolderTree nay nhận history, truyện đang đọc hiện thanh % +
+  "Đang đọc", đọc xong hiện "Đã đọc xong".
+- **Lỗi phụ tự thấy khi soi:** mở truyện từ thư mục/kệ (ngoài mục Đang đọc
+  dở) bắt đầu trang 0 và ghi đè mất tiến độ — nay mở từ đâu cũng vào đúng
+  trang đang đọc, sách đọc xong mới về trang 0.
+- **Đã kiểm ở đây:** typecheck sạch, build sạch, test 27/27 nhóm (thêm 3
+  nhóm v0.3.19: save không mất path, khớp/vá bản ghi mất path, tiến độ thư
+  mục + trang resume); SQL COALESCE kiểm bằng sqlite thật.
+- **Chưa test được ở đây:** không có cargo/WebView2/file MOBI thật trên VM —
+  cửa cuối là build GitHub Actions + Thiện test trên máy thật đúng 3 chỗ:
+  Đọc tiếp Battle-Royale, bìa thẻ Tiếp tục đọc, % trong thư mục.
+
 ### v0.3.13 — mặt SAU của trang lật hiện đúng (hết soi gương / hết tàng hình) (28/11/2026)
 Thiện bảo: "không ổn rồi; giờ mày tự chạy phần mềm, tự phân tích lỗi
 đi, xem lỗi như nào báo tao." Mio tự chạy thật: tải Chrome for Testing
