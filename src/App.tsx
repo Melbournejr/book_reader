@@ -29,6 +29,12 @@ import { searchTextPages, stripHtml } from "./lib/search";
 import { downscaleDataUrl } from "./lib/thumbs";
 import { resolveInitialRtl } from "./lib/spread";
 import { APP_VERSION } from "./lib/update";
+import { buildProgressEntry, progressMetaOf } from "./lib/progress";
+import {
+  findLocalForHistoryEntry,
+  planHistoryPathBackfill,
+  resolveResumePage,
+} from "./lib/shelfState";
 
 type OpenBook =
   | { kind: "local"; meta: BookMeta; startPage: number }
@@ -198,13 +204,35 @@ export default function App() {
     }
   };
 
+  // v0.3.19: cache metadata sách (path/source/title/format) theo id, sống độc
+  // lập với render. Trước đây metadata chỉ nằm trong historyRef mà ref bị
+  // `historyRef.current = history` mỗi render ghi đè — sách mở với
+  // refreshUi=false (MOBI) chưa vào history state nên lần lưu tiến độ lúc
+  // lật trang không tìm thấy entry, ghi path=null đè mất đường dẫn trong DB.
+  const historyRef = useRef<HistoryEntry[]>([]);
+  const bookMetaCacheRef = useRef(new Map<string, Partial<HistoryEntry>>());
+  const rememberBookMeta = useCallback(
+    (id: string, meta: Partial<HistoryEntry>) => {
+      const picked = progressMetaOf(meta);
+      if (Object.keys(picked).length === 0) return;
+      bookMetaCacheRef.current.set(id, {
+        ...bookMetaCacheRef.current.get(id),
+        ...picked,
+      });
+    },
+    [],
+  );
+
   const reloadHistory = useCallback(async () => {
     try {
-      setHistory(await api.historyList());
+      const list = await api.historyList();
+      historyRef.current = list;
+      for (const h of list) rememberBookMeta(h.id, h);
+      setHistory(list);
     } catch {
       setHistory([]);
     }
-  }, []);
+  }, [rememberBookMeta]);
 
   useEffect(() => {
     void reloadHistory();
@@ -220,8 +248,27 @@ export default function App() {
       .catch(() => setLocalBooks([]));
   }, []);
 
-  const historyRef = useRef<HistoryEntry[]>([]);
-  historyRef.current = history;
+  // v0.3.19: vá path cho các bản ghi lịch sử local đã bị mất path (lỗi cũ
+  // ghi path=NULL lúc lật trang). Khớp được với file trên máy thì ghi lại
+  // path vào DB, giữ nguyên trang/tiến độ — Đọc tiếp và bìa tự đúng lại.
+  const backfillTriedRef = useRef(new Set<string>());
+  useEffect(() => {
+    const plan = planHistoryPathBackfill(history, localBooks).filter(
+      (p) => !backfillTriedRef.current.has(p.entry.id),
+    );
+    if (plan.length === 0) return;
+    for (const p of plan) backfillTriedRef.current.add(p.entry.id);
+    void (async () => {
+      for (const { entry, path } of plan) {
+        rememberBookMeta(entry.id, { path });
+        await api
+          .historySave({ ...entry, path } as unknown as Record<string, unknown>)
+          .catch(() => {});
+      }
+      await reloadHistory();
+    })();
+  }, [history, localBooks, reloadHistory, rememberBookMeta]);
+
   const titleRef = useRef(title);
   titleRef.current = title;
   const openRef = useRef<OpenBook>(null);
@@ -235,26 +282,19 @@ export default function App() {
       extra: Partial<HistoryEntry> = {},
       refreshUi = true,
     ) => {
-      const entry = historyRef.current.find((h) => h.id === id);
-      const percent = totalPages > 0 ? page / Math.max(1, totalPages - 1) : 0;
-      const now = Date.now();
-      const status = page >= totalPages - 1 && totalPages > 0 ? "done" : "reading";
-      const base: HistoryEntry = {
+      // v0.3.19: gộp metadata extra > cache > entry cũ, không bao giờ để
+      // path/source/title/format đã biết thành rỗng (xem lib/progress.ts).
+      rememberBookMeta(id, extra);
+      const base = buildProgressEntry({
         id,
-        source: (extra.source ?? entry?.source ?? "local") as HistoryEntry["source"],
-        path: extra.path ?? entry?.path ?? null,
-        telegram_file_id: extra.telegram_file_id ?? entry?.telegram_file_id ?? null,
-        telegram_msg_id: extra.telegram_msg_id ?? entry?.telegram_msg_id ?? null,
-        title: extra.title ?? entry?.title ?? titleRef.current,
-        format: extra.format ?? entry?.format ?? "cbz",
-        current_page: page,
-        total_pages: totalPages,
-        chapter: extra.chapter ?? entry?.chapter ?? null,
-        percent,
-        last_read: now,
-        status,
-        file_exists: entry?.file_exists ?? true,
-      };
+        page,
+        totalPages,
+        extra,
+        cached: bookMetaCacheRef.current.get(id),
+        existing: historyRef.current.find((h) => h.id === id),
+        titleFallback: titleRef.current,
+      });
+      rememberBookMeta(id, base);
       // Cập nhật sẵn trong bộ nhớ ref để các lần lật kế tiếp đọc đúng metadata
       // mà KHÔNG gọi setHistory gây re-render toàn App + Reader giữa lúc lật.
       historyRef.current = [
@@ -264,7 +304,7 @@ export default function App() {
       await api.historySave(base as unknown as Record<string, unknown>);
       if (refreshUi) void reloadHistory();
     },
-    [reloadHistory],
+    [reloadHistory, rememberBookMeta],
   );
 
   // Dịch mã lỗi từ các bộ đọc (PDF/MOBI/CBR) thành câu báo rõ cho người đọc.
@@ -295,7 +335,21 @@ export default function App() {
 
   // ---- Mở sách local: CBZ/CBR đọc lười từng trang, EPUB/MOBI đọc chương,
   // PDF render từng trang qua pdf.js (range transport, không nạp cả file) ----
-  const openLocal = async (meta: BookMeta, startPage = 0) => {
+  const openLocal = async (meta: BookMeta, explicitStartPage?: number) => {
+    // v0.3.19: không chỉ định trang thì vào đúng trang đang đọc dở trong
+    // lịch sử (kệ/thư mục/chọn file đều vậy), sách đọc xong mới về trang 0.
+    // Trước đây mặc định trang 0 rồi lưu đè, xóa mất tiến độ.
+    const startPage = resolveResumePage(
+      meta,
+      historyRef.current,
+      explicitStartPage,
+    );
+    rememberBookMeta(meta.id, {
+      source: "local",
+      path: meta.path,
+      title: meta.name,
+      format: meta.format,
+    });
     setOpenError("");
     setLoading(`Đang mở ${meta.name}…`);
     try {
@@ -593,27 +647,39 @@ export default function App() {
   };
 
   const resume = async (h: HistoryEntry) => {
-    if (h.source === "local" && h.path) {
-      const norm = (p: string) => p.trim().replace(/\\/g, "/").toLowerCase();
-      const matched = localBooks.find(
-        (m) => m.id === h.id || norm(m.path) === norm(h.path!),
-      );
-      if (matched) {
-        await openLocal(matched, h.current_page);
-        return;
+    // v0.3.19: chỉ sách Telegram mới sang Nguồn sách. Sách local mất path
+    // (bản ghi cũ bị lỗi ghi path=NULL) thì khớp với file trên máy để mở
+    // luôn + vá path; không khớp được mới báo chỉ lại đường dẫn.
+    if (h.source === "telegram") {
+      setScreen("sources");
+      return;
+    }
+    const matched = findLocalForHistoryEntry(h, localBooks);
+    if (matched) {
+      if (!h.path) {
+        rememberBookMeta(h.id, { path: matched.path });
+        void api
+          .historySave({
+            ...h,
+            path: matched.path,
+          } as unknown as Record<string, unknown>)
+          .catch(() => {});
       }
+      await openLocal(matched, h.current_page);
+      return;
+    }
+    if (h.path) {
       try {
         const meta = await api.fileMetadata(h.path);
         await openLocal(meta, h.current_page);
+        return;
       } catch {
-        setOpenError(
-          `Không mở được "${h.title}" — file đã bị dời hoặc xóa. Bấm vào sách đó trong thư viện để chỉ lại đường dẫn.`,
-        );
+        // Rơi xuống thông báo chỉ lại đường dẫn bên dưới.
       }
-    } else {
-      // Sách Telegram: mở lại từ màn Nguồn sách (panel Telegram giữ client).
-      setScreen("sources");
     }
+    setOpenError(
+      `Không mở được "${h.title}" — file đã bị dời hoặc xóa. Bấm vào sách đó trong thư viện để chỉ lại đường dẫn.`,
+    );
   };
 
   const resumeById = async (bookId: string) => {
@@ -668,7 +734,7 @@ export default function App() {
   const progressSaveTimerRef = useRef<number | null>(null);
   const pendingProgressRef = useRef<{ id: string; page: number; total: number } | null>(null);
 
-  const flushPendingProgress = useCallback(() => {
+  const flushPendingProgress = useCallback(async () => {
     if (progressSaveTimerRef.current !== null) {
       window.clearTimeout(progressSaveTimerRef.current);
       progressSaveTimerRef.current = null;
@@ -676,7 +742,7 @@ export default function App() {
     const p = pendingProgressRef.current;
     pendingProgressRef.current = null;
     if (p) {
-      void saveProgress(p.id, p.page, p.total, {}, false);
+      await saveProgress(p.id, p.page, p.total, {}, false);
     }
   }, [saveProgress]);
 
@@ -708,7 +774,9 @@ export default function App() {
   );
 
   const closeReader = useCallback(() => {
-    flushPendingProgress();
+    // Lưu nốt tiến độ xong mới nạp lại lịch sử, tránh nạp phải bản cũ
+    // (trang/% ở thẻ Tiếp tục đọc và thư mục phải đúng ngay khi thoát ra).
+    void flushPendingProgress().then(() => reloadHistory());
     cleanupRef.current?.();
     cleanupRef.current = null;
     ttsTextRef.current = null;
@@ -717,7 +785,6 @@ export default function App() {
     setInitialSettings(null);
     setOpen(null);
     setReader(null);
-    void reloadHistory();
     void reloadBookmarkCount();
   }, [flushPendingProgress, reloadHistory, reloadBookmarkCount]);
 
@@ -860,6 +927,7 @@ export default function App() {
         ) : screen === "folders" ? (
           <FolderTree
             root={localFolder}
+            history={history}
             onPickFolder={() => void pickFolder()}
             onOpenLocal={(b) => void openLocal(b)}
           />

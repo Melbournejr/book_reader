@@ -951,4 +951,8 @@ button.dir-prompt-close:hover:not(:disabled) {
 .ft-go { color: var(--muted); font-size: 18px; }
 .ft-badge { flex: none; font-size: 10px; font-weight: 700; letter-spacing: 0.03em; color: var(--accent-ink); background: #f3ddd2; border-radius: 4px; padding: 2px 5px; }
 .ft-size { flex: none; color: var(--muted); font-size: 12px; }
+.ft-progress { flex: none; display: flex; flex-direction: column; gap: 3px; width: 118px; }
+.ft-progress-label { font-size: 11px; font-weight: 600; color: var(--accent-ink); white-space: nowrap; }
+.ft-progress-bar { display: block; height: 5px; border-radius: 3px; background: #e7ddcd; overflow: hidden; }
+.ft-progress-bar > i { display: block; height: 100%; background: #e0572f; border-radius: 3px; }
 .ft-empty { color: var(--muted); padding: 18px 4px; line-height: 1.6; }
