@@ -32,9 +32,16 @@ import { APP_VERSION } from "./lib/update";
 import { buildProgressEntry, progressMetaOf } from "./lib/progress";
 import {
   findLocalForHistoryEntry,
+  historyForLocalBook,
   planHistoryPathBackfill,
   resolveResumePage,
 } from "./lib/shelfState";
+import {
+  parseReaderSettings,
+  resolveBookSettings,
+  settingsKeyForMeta,
+  shouldSaveProgressOnOpen,
+} from "./lib/bookSettings";
 
 type OpenBook =
   | { kind: "local"; meta: BookMeta; startPage: number }
@@ -192,13 +199,60 @@ export default function App() {
     };
   }, [open, reader, flushSession, reloadStats]);
 
-  /** Cài đặt riêng cuốn này đã lưu (zoom/fit/crop/2-trang...), hỏng thì mặc định. */
-  const loadSettings = async (id: string): Promise<ReaderSettings | null> => {
+  /**
+   * Cài đặt riêng cuốn này (v0.3.20): khóa theo đường dẫn chuẩn hóa trong
+   * bảng book_settings; nhặt lại cài đặt cũ trong history.settings khớp
+   * đường dẫn; chiều đọc chưa lưu thì đọc cờ metadata của file (EPUB/CBZ),
+   * rồi kế thừa cuốn cùng thư mục, cuối cùng mới hỏi 1 lần.
+   */
+  const loadSettingsForMeta = async (
+    meta: BookMeta,
+  ): Promise<ReaderSettings | null> => {
     try {
-      const raw = await api.historySettingsGet(id);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as ReaderSettings;
-      return parsed && typeof parsed === "object" ? parsed : null;
+      const [stored, legacy] = await Promise.all([
+        api.bookSettingsList().catch(() => []),
+        api.historySettingsLegacy().catch(() => []),
+      ]);
+      const key = settingsKeyForMeta(meta);
+      let resolved = resolveBookSettings({
+        key,
+        stored,
+        legacy,
+        metadataRtl: null,
+      });
+      if (
+        resolved.rtlSource !== "saved" &&
+        (meta.format === "cbz" || meta.format === "epub")
+      ) {
+        const hint = await api
+          .bookDirectionHint(meta.path, meta.format)
+          .catch(() => null);
+        if (hint !== null) {
+          resolved = resolveBookSettings({
+            key,
+            stored,
+            legacy,
+            metadataRtl: hint,
+          });
+        }
+      }
+      return resolved.settings;
+    } catch {
+      return null;
+    }
+  };
+
+  /** Cài đặt theo khóa trực tiếp (sách Telegram: tg:<file_id>). */
+  const loadSettingsForKey = async (
+    key: string,
+  ): Promise<ReaderSettings | null> => {
+    try {
+      const stored = await api.bookSettingsList().catch(() => []);
+      const hit = stored.find((e) => e.key === key);
+      if (hit) return parseReaderSettings(hit.settings);
+      return parseReaderSettings(
+        await api.historySettingsGet(key).catch(() => null),
+      );
     } catch {
       return null;
     }
@@ -307,6 +361,23 @@ export default function App() {
     [reloadHistory, rememberBookMeta],
   );
 
+  /**
+   * Lưu tiến độ lúc MỞ sách (v0.3.20): mở ở trang 0 không bao giờ ghi đè
+   * tiến độ đang đọc dở — chốt an toàn để không mất trang kiểu mở từ kệ
+   * bị điền trang 0 (v0.3.19). Lật trang/đóng sách vẫn lưu bình thường.
+   */
+  const saveProgressOnOpen = async (
+    meta: BookMeta,
+    startPage: number,
+    totalPages: number,
+    extra: Partial<HistoryEntry>,
+    refreshUi = true,
+  ) => {
+    const existing = historyForLocalBook(meta, historyRef.current);
+    if (!shouldSaveProgressOnOpen(startPage, existing)) return;
+    await saveProgress(meta.id, startPage, totalPages, extra, refreshUi);
+  };
+
   // Dịch mã lỗi từ các bộ đọc (PDF/MOBI/CBR) thành câu báo rõ cho người đọc.
   const friendlyOpenError = (e: unknown): string => {
     const msg = e instanceof Error ? e.message : String(e);
@@ -399,10 +470,10 @@ export default function App() {
           searchApi: { search: null },
           thumbApi: { thumb },
         });
-        setInitialSettings(await loadSettings(meta.id));
+        setInitialSettings(await loadSettingsForMeta(meta));
         setTitle(meta.name);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(meta.id, startPage, total, {
+        await saveProgressOnOpen(meta, startPage, total, {
           source: "local",
           path: meta.path,
           title: meta.name,
@@ -455,11 +526,11 @@ export default function App() {
           },
           thumbApi: { thumb: null, chapterTitles: toc.map((c) => c.title) },
         });
-        setInitialSettings(await loadSettings(meta.id));
+        setInitialSettings(await loadSettingsForMeta(meta));
         setTitle(meta.name);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(
-          meta.id,
+        await saveProgressOnOpen(
+          meta,
           startPage,
           total,
           {
@@ -504,10 +575,10 @@ export default function App() {
           },
           thumbApi: { thumb: (i) => book.renderThumb(i) },
         });
-        setInitialSettings(await loadSettings(meta.id));
+        setInitialSettings(await loadSettingsForMeta(meta));
         setTitle(meta.name);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(meta.id, startPage, total, {
+        await saveProgressOnOpen(meta, startPage, total, {
           source: "local",
           path: meta.path,
           title: meta.name,
@@ -538,11 +609,11 @@ export default function App() {
           },
           thumbApi: { thumb: null, chapterTitles: book.chapterTitles },
         });
-        setInitialSettings(await loadSettings(meta.id));
+        setInitialSettings(await loadSettingsForMeta(meta));
         setTitle(book.title);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(
-          meta.id,
+        await saveProgressOnOpen(
+          meta,
           startPage,
           total,
           {
@@ -579,10 +650,10 @@ export default function App() {
           searchApi: { search: null },
           thumbApi: { thumb },
         });
-        setInitialSettings(await loadSettings(meta.id));
+        setInitialSettings(await loadSettingsForMeta(meta));
         setTitle(meta.name);
         setOpen({ kind: "local", meta, startPage });
-        await saveProgress(meta.id, startPage, total, {
+        await saveProgressOnOpen(meta, startPage, total, {
           source: "local",
           path: meta.path,
           title: meta.name,
@@ -629,7 +700,7 @@ export default function App() {
         thumbApi: { thumb },
       });
       const id = `tg:${file.file_id}`;
-      setInitialSettings(await loadSettings(id));
+      setInitialSettings(await loadSettingsForKey(id));
       setTitle(file.name);
       setOpen({ kind: "telegram", file, client, startPage: 0 });
       await saveProgress(id, 0, entries.length, {
@@ -892,6 +963,11 @@ export default function App() {
           <Reader
             title={title}
             bookId={open.kind === "local" ? open.meta.id : `tg:${open.file.file_id}`}
+            settingsKey={
+              open.kind === "local"
+                ? settingsKeyForMeta(open.meta)
+                : `tg:${open.file.file_id}`
+            }
             format={open.kind === "local" ? open.meta.format : "cbz"}
             total={reader.total}
             initialPages={reader.initialPages}
@@ -914,7 +990,7 @@ export default function App() {
             history={history}
             opdsPaths={opdsPaths}
             continueBook={continueBook}
-            onOpenLocal={(b, startPage) => void openLocal(b, startPage ?? 0)}
+            onOpenLocal={(b, startPage) => void openLocal(b, startPage)}
             onPickFile={() => void pickFile()}
             onPickFolder={() => void pickFolder()}
             onResume={(h) => void resume(h)}
