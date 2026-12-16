@@ -39,6 +39,99 @@ export function normBookStem(name: string): string {
 }
 
 /**
+ * Tìm file trên máy ứng với 1 bản ghi lịch sử (v0.3.19): khớp id, rồi đường
+ * dẫn chuẩn hóa, cuối cùng (chỉ sách local) khớp tên + định dạng. Đường khớp
+ * tên này cứu các bản ghi cũ bị mất path (path NULL) — vẫn mở/vá được.
+ */
+export function findLocalForHistoryEntry(
+  h: HistoryEntry,
+  localBooks: BookMeta[],
+): BookMeta | undefined {
+  const byId = localBooks.find((m) => m.id === h.id);
+  if (byId) return byId;
+  const np = normBookPath(h.path);
+  if (np) {
+    const byPath = localBooks.find((m) => normBookPath(m.path) === np);
+    if (byPath) return byPath;
+  }
+  if (h.source === "local") {
+    const stem = normBookStem(h.title);
+    const fmt = h.format.toLowerCase();
+    return localBooks.find(
+      (m) => normBookStem(m.name) === stem && m.format.toLowerCase() === fmt,
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Tìm bản ghi lịch sử ứng với 1 file trên máy (v0.3.19): khớp id (kể cả dạng
+ * cũ `local:<path>`), rồi đường dẫn chuẩn hóa, cuối cùng khớp bản ghi local
+ * bị mất path theo tên + định dạng để thư mục/kệ vẫn hiện tiến độ của nó.
+ */
+export function historyForLocalBook(
+  meta: BookMeta,
+  history: HistoryEntry[],
+): HistoryEntry | undefined {
+  const byId =
+    history.find((h) => h.id === meta.id) ??
+    history.find((h) => h.id === `local:${meta.path}`);
+  if (byId) return byId;
+  const np = normBookPath(meta.path);
+  if (np) {
+    const byPath = history.find((h) => normBookPath(h.path) === np);
+    if (byPath) return byPath;
+  }
+  const stem = normBookStem(meta.name);
+  const fmt = meta.format.toLowerCase();
+  return history.find(
+    (h) =>
+      h.source === "local" &&
+      !h.path &&
+      normBookStem(h.title) === stem &&
+      h.format.toLowerCase() === fmt,
+  );
+}
+
+/**
+ * Trang bắt đầu khi mở 1 file local (v0.3.19): trang được chỉ định rõ thì
+ * dùng nó; không thì vào đúng trang đang đọc dở trong lịch sử (mọi lối vào:
+ * kệ, thư mục, chọn file) — sách đã đọc xong mới bắt đầu lại từ trang 0.
+ * Trước đây mở từ thư mục/kệ luôn về trang 0 và ghi đè mất tiến độ.
+ */
+export function resolveResumePage(
+  meta: BookMeta,
+  history: HistoryEntry[],
+  explicitPage?: number,
+): number {
+  if (explicitPage !== undefined && explicitPage !== null) {
+    return Math.max(0, explicitPage);
+  }
+  const h = historyForLocalBook(meta, history);
+  if (!h || h.status === "done") return 0;
+  return Math.max(0, h.current_page);
+}
+
+/**
+ * Kế hoạch vá path cho các bản ghi local bị mất path (v0.3.19): trả danh sách
+ * {entry, path} khớp được với file trên máy để ghi lại vào DB, giữ nguyên
+ * trang/tiến độ. Không khớp được thì bỏ qua, không xóa lịch sử.
+ */
+export function planHistoryPathBackfill(
+  history: HistoryEntry[],
+  localBooks: BookMeta[],
+): { entry: HistoryEntry; path: string }[] {
+  if (localBooks.length === 0) return [];
+  const out: { entry: HistoryEntry; path: string }[] = [];
+  for (const h of history) {
+    if (h.source !== "local" || h.path) continue;
+    const matched = findLocalForHistoryEntry(h, localBooks);
+    if (matched) out.push({ entry: h, path: matched.path });
+  }
+  return out;
+}
+
+/**
  * Xây danh sách thẻ hiển thị trên kệ sách cho từng bộ lọc:
  * - Khử trùng `localBooks` theo đường dẫn chuẩn hóa (tránh lặp file trên Windows).
  * - Khử trùng bản Telegram trùng đường dẫn hoặc trùng (tên sách + định dạng) với
