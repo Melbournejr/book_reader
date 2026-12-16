@@ -47,7 +47,15 @@ import {
   supportsLazyBookCover,
 } from "../src/lib/covers";
 import { isCanvasBlank } from "../src/lib/pdfUtils";
-import { buildLibraryItems, ShelfStateStore } from "../src/lib/shelfState";
+import {
+  buildLibraryItems,
+  findLocalForHistoryEntry,
+  historyForLocalBook,
+  planHistoryPathBackfill,
+  resolveResumePage,
+  ShelfStateStore,
+} from "../src/lib/shelfState";
+import { buildProgressEntry, progressMetaOf } from "../src/lib/progress";
 import {
   extractFullPageImageUrl,
   extractPageImageUrls,
@@ -633,7 +641,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.18");
+    assert.equal(APP_VERSION, "0.3.19");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1026,14 +1034,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.18 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.19 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.18");
-    assert.equal(tauriCfg.version, "0.3.18");
-    assert.equal(APP_VERSION, "0.3.18");
+    assert.equal(pkg.version, "0.3.19");
+    assert.equal(tauriCfg.version, "0.3.19");
+    assert.equal(APP_VERSION, "0.3.19");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1524,6 +1532,136 @@ async function runAllTests() {
       }),
     );
     assert.ok(mobiHtml.includes("spread-viewport fit-locked"));
+  });
+
+  // v0.3.19 — lỗi 1+2: lưu tiến độ lúc lật trang không được làm mất path.
+  // Mô phỏng đúng ca hỏng: mở MOBI (save extra có path, refreshUi=false nên
+  // entry chưa vào history state), rồi lật trang save extra={} khi historyRef
+  // đã bị render ghi đè (existing=undefined) — cache phải giữ path.
+  check("v0.3.19 progress save never wipes path/source/title/format", () => {
+    const cache = new Map<string, Partial<import("../src/types").HistoryEntry>>();
+    const remember = (id: string, meta: Partial<import("../src/types").HistoryEntry>) => {
+      const picked = progressMetaOf(meta);
+      if (Object.keys(picked).length)
+        cache.set(id, { ...cache.get(id), ...picked });
+    };
+    const id = "local:E:\\Truyen\\Battle-Royale_vol02.mobi";
+    remember(id, {
+      source: "local",
+      path: "E:\\Truyen\\Battle-Royale_vol02.mobi",
+      title: "Battle-Royale_vol02",
+      format: "mobi",
+    });
+    const turned = buildProgressEntry({
+      id,
+      page: 9,
+      totalPages: 174,
+      extra: {},
+      cached: cache.get(id),
+      existing: undefined,
+      titleFallback: "Battle-Royale_vol02",
+      now: 123,
+    });
+    assert.equal(turned.path, "E:\\Truyen\\Battle-Royale_vol02.mobi");
+    assert.equal(turned.source, "local");
+    assert.equal(turned.format, "mobi");
+    assert.equal(turned.current_page, 9);
+    assert.equal(turned.status, "reading");
+    // Không cache, không existing: vẫn dựng được entry mặc định, không crash.
+    const bare = buildProgressEntry({ id: "x", page: 0, totalPages: 10 });
+    assert.equal(bare.path, null);
+    assert.equal(bare.source, "local");
+  });
+
+  // v0.3.19 — resume/backfill: bản ghi local mất path vẫn khớp file trên máy.
+  check("v0.3.19 null-path local history matches local file and backfills", () => {
+    const local = [
+      {
+        id: "local:E:\\Truyen\\Battle-Royale_vol02.mobi",
+        path: "E:\\Truyen\\Battle-Royale_vol02.mobi",
+        name: "Battle-Royale_vol02.mobi",
+        format: "mobi",
+        size: 100,
+        modified: 0,
+      },
+      {
+        id: "local:E:\\Truyen\\Hesman.pdf",
+        path: "E:\\Truyen\\Hesman.pdf",
+        name: "Hesman.pdf",
+        format: "pdf",
+        size: 100,
+        modified: 0,
+      },
+    ];
+    const broken = {
+      id: "old-id-khac",
+      source: "local" as const,
+      path: null,
+      title: "Battle-Royale_vol02",
+      format: "mobi",
+      current_page: 9,
+      total_pages: 174,
+      percent: 0.05,
+      last_read: 1,
+      status: "reading",
+      file_exists: true,
+    };
+    const matched = findLocalForHistoryEntry(broken, local);
+    assert.equal(matched?.path, "E:\\Truyen\\Battle-Royale_vol02.mobi");
+    const plan = planHistoryPathBackfill([broken], local);
+    assert.equal(plan.length, 1);
+    assert.equal(plan[0]!.path, matched!.path);
+    assert.equal(plan[0]!.entry.current_page, 9);
+    // Telegram không được khớp theo tên (chỉ local mới cứu theo tên).
+    const tg = { ...broken, id: "tg:1", source: "telegram" as const };
+    assert.equal(findLocalForHistoryEntry(tg, local), undefined);
+    assert.equal(planHistoryPathBackfill([tg], local).length, 0);
+    // Đã có path thì không nằm trong kế hoạch vá.
+    assert.equal(
+      planHistoryPathBackfill([{ ...broken, path: matched!.path }], local).length,
+      0,
+    );
+  });
+
+  // v0.3.19 — lỗi 3 + lỗi phụ: thư mục hiện tiến độ, mở sách vào đúng trang.
+  check("v0.3.19 folder progress match and resume page resolution", () => {
+    const meta = {
+      id: "local:E:\\Truyen\\Battle-Royale_vol02.mobi",
+      path: "E:\\Truyen\\Battle-Royale_vol02.mobi",
+      name: "Battle-Royale_vol02.mobi",
+      format: "mobi",
+      size: 100,
+      modified: 0,
+    };
+    const reading = {
+      id: meta.id,
+      source: "local" as const,
+      path: meta.path,
+      title: "Battle-Royale_vol02",
+      format: "mobi",
+      current_page: 9,
+      total_pages: 174,
+      percent: 0.05,
+      last_read: 1,
+      status: "reading",
+      file_exists: true,
+    };
+    assert.equal(historyForLocalBook(meta, [reading])?.current_page, 9);
+    // Bản ghi hỏng path vẫn gắn được vào file trong thư mục theo tên+format.
+    assert.equal(
+      historyForLocalBook(meta, [{ ...reading, id: "old", path: null }])
+        ?.current_page,
+      9,
+    );
+    // Mở không chỉ định trang -> đúng trang đang đọc; chỉ định rõ -> dùng nó;
+    // đọc xong -> bắt đầu lại trang 0; chưa đọc -> trang 0.
+    assert.equal(resolveResumePage(meta, [reading]), 9);
+    assert.equal(resolveResumePage(meta, [reading], 3), 3);
+    assert.equal(
+      resolveResumePage(meta, [{ ...reading, status: "done", current_page: 173 }]),
+      0,
+    );
+    assert.equal(resolveResumePage(meta, []), 0);
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
