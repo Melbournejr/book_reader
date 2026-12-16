@@ -289,6 +289,72 @@ pub fn load_settings(db_path: &Path, book_id: &str) -> Result<Option<String>, St
     }
 }
 
+/// v0.3.20: cài đặt riêng từng cuốn trong bảng book_settings, khóa theo
+/// đường dẫn chuẩn hóa. Lưu kiểu upsert — không phụ thuộc dòng lịch sử đã
+/// tồn tại hay chưa (trước đây UPDATE history, dòng chưa tạo là lưu hụt).
+#[derive(Debug, Serialize)]
+pub struct StoredSettings {
+    pub key: String,
+    pub settings: String,
+}
+
+pub fn save_book_settings(
+    db_path: &Path,
+    key: &str,
+    settings: &str,
+    updated_at: i64,
+) -> Result<(), String> {
+    let conn = db::open(db_path)?;
+    conn.execute(
+        "INSERT INTO book_settings (key, settings, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            settings = excluded.settings,
+            updated_at = excluded.updated_at",
+        rusqlite::params![key, settings, updated_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn list_book_settings(db_path: &Path) -> Result<Vec<StoredSettings>, String> {
+    let conn = db::open(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT key, settings FROM book_settings")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StoredSettings {
+                key: r.get(0)?,
+                settings: r.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Cài đặt cũ còn trong history.settings (trước v0.3.20), kèm đường dẫn để
+/// frontend khớp theo đường dẫn chuẩn hóa + kế thừa cùng thư mục.
+pub fn list_legacy_settings(db_path: &Path) -> Result<Vec<StoredSettings>, String> {
+    let conn = db::open(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, settings FROM history
+             WHERE settings IS NOT NULL AND settings != ''
+               AND path IS NOT NULL AND path != ''",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StoredSettings {
+                key: r.get(0)?,
+                settings: r.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 /// File local bị đổi tên / dời chỗ: chỉ lại đường dẫn mới, giữ nguyên lịch sử.
 pub fn relink(db_path: &Path, old_id: &str, new_path: &str) -> Result<(), String> {
     let conn = db::open(db_path)?;

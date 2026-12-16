@@ -3,7 +3,6 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -141,9 +140,12 @@ fn ext_of(p: &Path) -> String {
 }
 
 fn local_id(path: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(path.as_bytes());
-    format!("local:{:x}", h.finalize())
+    // v0.3.20: băm đường dẫn ĐÃ CHUẨN HÓA (thống nhất dấu gạch, hoa/thường,
+    // bỏ gạch cuối) — mở cùng một cuốn từ kệ/thư mục/lịch sử/chọn file đều
+    // ra cùng một id. Trước đây băm chuỗi nguyên văn nên lệch dấu gạch là
+    // thành "cuốn khác", mất cài đặt + tách lịch sử. DB cũ được db::init
+    // di trú id theo cùng chuẩn này.
+    db::local_id_for_path(path)
 }
 
 fn is_book(p: &Path) -> bool {
@@ -506,6 +508,89 @@ fn history_settings_save(
     history::save_settings(&p, &book_id, &settings)
 }
 
+// v0.3.20: cài đặt riêng từng cuốn khóa theo đường dẫn chuẩn hóa (bảng
+// book_settings), lưu upsert không phụ thuộc dòng lịch sử.
+#[tauri::command]
+fn book_settings_save(
+    state: State<AppState>,
+    key: String,
+    settings: String,
+) -> Result<(), String> {
+    let p = state.db_path.lock().unwrap().clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    history::save_book_settings(&p, &key, &settings, now)
+}
+
+#[tauri::command]
+fn book_settings_list(
+    state: State<AppState>,
+) -> Result<Vec<history::StoredSettings>, String> {
+    let p = state.db_path.lock().unwrap().clone();
+    history::list_book_settings(&p)
+}
+
+#[tauri::command]
+fn history_settings_legacy(
+    state: State<AppState>,
+) -> Result<Vec<history::StoredSettings>, String> {
+    let p = state.db_path.lock().unwrap().clone();
+    history::list_legacy_settings(&p)
+}
+
+/// v0.3.20: cờ chiều đọc file tự khai trong metadata, nếu có.
+/// EPUB: thuộc tính page-progression-direction trong OPF (rtl/ltr).
+/// CBZ: ComicInfo.xml <Manga>YesAndRightToLeft</Manga>.
+/// Không có cờ -> None (frontend kế thừa cùng thư mục hoặc hỏi 1 lần).
+#[tauri::command]
+fn book_direction_hint(path: String, format: String) -> Option<bool> {
+    let f = File::open(&path).ok()?;
+    let mut zip = ZipArchive::new(f).ok()?;
+    match format.to_lowercase().as_str() {
+        "cbz" | "zip" => {
+            let mut entry = zip.by_name("ComicInfo.xml").ok()?;
+            let mut text = String::new();
+            entry.read_to_string(&mut text).ok()?;
+            if text.contains("YesAndRightToLeft") {
+                Some(true)
+            } else if text.contains("<Manga>") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        "epub" => {
+            let mut container = String::new();
+            zip.by_name("META-INF/container.xml")
+                .ok()?
+                .read_to_string(&mut container)
+                .ok()?;
+            let opf_path = container
+                .split("full-path=\"")
+                .nth(1)?
+                .split('"')
+                .next()?
+                .to_string();
+            let mut opf = String::new();
+            zip.by_name(&opf_path).ok()?.read_to_string(&mut opf).ok()?;
+            if opf.contains("page-progression-direction=\"rtl\"")
+                || opf.contains("page-progression-direction='rtl'")
+            {
+                Some(true)
+            } else if opf.contains("page-progression-direction=\"ltr\"")
+                || opf.contains("page-progression-direction='ltr'")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[tauri::command]
 fn history_relink(
     state: State<AppState>,
@@ -823,6 +908,10 @@ fn main() {
             highlight_delete,
             history_settings_get,
             history_settings_save,
+            book_settings_save,
+            book_settings_list,
+            history_settings_legacy,
+            book_direction_hint,
             history_relink,
             history_delete,
             stats_session,
