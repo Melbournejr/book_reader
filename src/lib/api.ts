@@ -64,6 +64,15 @@ export const api = {
     invoke<string | null>("history_settings_get", { book_id: bookId }),
   historySettingsSave: (bookId: string, settings: string) =>
     invoke("history_settings_save", { book_id: bookId, settings }),
+  // v0.3.20: cài đặt riêng từng cuốn khóa theo đường dẫn chuẩn hóa.
+  bookSettingsSave: (key: string, settings: string) =>
+    invoke("book_settings_save", { key, settings }),
+  bookSettingsList: () =>
+    invoke<{ key: string; settings: string }[]>("book_settings_list"),
+  historySettingsLegacy: () =>
+    invoke<{ key: string; settings: string }[]>("history_settings_legacy"),
+  bookDirectionHint: (path: string, format: string) =>
+    invoke<boolean | null>("book_direction_hint", { path, format }),
   statsSession: (s: {
     book_id: string;
     started_at: number;
