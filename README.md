@@ -196,6 +196,21 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.21 — nhiều thư mục gốc trên máy (17/12/2026)
+Thiện hỏi thay vì "Đổi thư mục gốc" thì thêm thư mục được không. Trước
+đây app chỉ giữ 1 gốc, chọn thư mục mới là thay gốc cũ, sách thư mục cũ
+biến khỏi kệ (nút "Thêm thư mục" ở Thư viện cũng là đổi gốc).
+- Danh sách thư mục gốc lưu localStorage; gốc cũ tự thành gốc đầu tiên,
+  không phải chọn lại, lịch sử/tiến độ không đụng.
+- Kệ quét gộp mọi gốc, trùng cuốn giữa các gốc (gốc lồng nhau) chỉ hiện
+  1 lần; gốc mất ổ/không đọc được thì bỏ qua, gốc còn lại vẫn hiện.
+- Màn Thư mục: tầng trên cùng là danh sách gốc, bấm vào gốc nào duyệt
+  gốc đó, nút "Thêm thư mục", mỗi gốc có nút bỏ khỏi danh sách (chỉ bỏ
+  khỏi app, file + lịch sử giữ nguyên). Chỉ 1 gốc thì vào thẳng như cũ.
+- Đã kiểm ở đây: typecheck/build sạch, test 30/30 nhóm. Chưa kiểm được:
+  WebView2/thư mục thật trên VM — cửa cuối là build GitHub Actions +
+  Thiện test trên máy thật.
+
 ### v0.3.20 — mở từ kệ giữ đúng trang, chiều đọc nhớ hẳn + kế thừa cùng bộ (16/12/2026)
 Thiện test v0.3.19: bìa + thư mục đã đúng, nhưng mở từ kệ/Đang đọc dở vẫn
 về trang 0 (chỗ nối còn sót `startPage ?? 0`, tiến độ vol02 bị ghi đè
