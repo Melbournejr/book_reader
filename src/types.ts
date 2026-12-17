@@ -149,8 +149,17 @@ export interface ReaderSettings {
   fontSize?: number;
   /** Giãn dòng sách chữ — mặc định 1.78 theo thiết kế v0.3.0. */
   lineHeight?: number;
-  /** true = chữ sans (Be Vietnam Pro), false = serif (Noto Serif). */
+  /** true = chữ sans (Be Vietnam Pro), false = serif (Noto Serif).
+   *  v0.3.23: chỉ còn để migrate sang fontId, không ghi mới nữa. */
   fontSans?: boolean;
+  /** Font đọc sách chữ (v0.3.23, xem lib/fonts.ts). */
+  fontId?: string;
+  /** Chế độ đọc sách chữ (v0.3.23): lật trang thật hay cuộn như cũ.
+   *  Mặc định "paged" cho EPUB/MOBI chữ. */
+  textMode?: "paged" | "scroll";
+  /** Chỗ đang đọc trong chương ở chế độ lật trang (v0.3.23): chương +
+   *  vị trí tương đối 0..1, để mở lại/đổi font/cỡ vẫn đúng chỗ. */
+  textPos?: { chapter: number; frac: number };
   /** Nền trang sách chữ: sáng / giấy / đêm. */
   pageTheme?: "light" | "paper" | "night";
 }
