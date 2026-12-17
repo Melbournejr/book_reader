@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type { BookMeta, FolderEntry, HistoryEntry } from "../types";
 import { historyForLocalBook, normProgress01 } from "../lib/shelfState";
@@ -6,8 +6,9 @@ import { historyForLocalBook, normProgress01 } from "../lib/shelfState";
 /**
  * Màn "Thư mục" (v0.3.3): duyệt thư mục truyện theo từng tầng như cây
  * thư mục trong Explorer — thư mục con trước, rồi tới file sách trong
- * thư mục đó. Mở thư mục to không còn đổ tất cả sách vào 1 danh sách
- * phẳng nữa; bấm vào thư mục để đi vào, bấm vào sách để mở đọc.
+ * thư mục đó. v0.3.21: nhiều thư mục gốc — tầng trên cùng là danh sách
+ * gốc, bấm vào gốc nào duyệt gốc đó, thêm/bỏ gốc ngay tại đây (bỏ chỉ
+ * bỏ khỏi app, file + lịch sử giữ nguyên).
  */
 
 function formatSize(bytes: number): string {
@@ -23,26 +24,48 @@ function baseName(p: string): string {
 }
 
 export default function FolderTree({
-  root,
+  roots,
   history,
-  onPickFolder,
+  onAddFolder,
+  onRemoveFolder,
   onOpenLocal,
 }: {
-  root: string | null;
+  /** Danh sách thư mục gốc trên máy (v0.3.21). */
+  roots: string[];
   /** Lịch sử đọc để hiện tiến độ từng truyện trong thư mục (v0.3.19). */
   history: HistoryEntry[];
-  onPickFolder: () => void;
+  onAddFolder: () => void;
+  onRemoveFolder: (folder: string) => void;
   onOpenLocal: (meta: BookMeta) => void;
 }) {
-  const [path, setPath] = useState<string | null>(root);
+  // Đang duyệt gốc nào; null = đang ở danh sách gốc. Chỉ 1 gốc thì vào
+  // thẳng như trước, khỏi thêm 1 cú bấm.
+  const [root, setRoot] = useState<string | null>(
+    roots.length === 1 ? roots[0]! : null,
+  );
+  const [path, setPath] = useState<string | null>(
+    roots.length === 1 ? roots[0]! : null,
+  );
   const [entries, setEntries] = useState<FolderEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const prevRootsLenRef = useRef(roots.length);
 
-  // Đổi thư mục gốc ngoài màn này (chọn lại ở Nguồn sách) thì theo luôn.
   useEffect(() => {
-    setPath(root);
-  }, [root]);
+    const prevLen = prevRootsLenRef.current;
+    prevRootsLenRef.current = roots.length;
+    // Gốc đang duyệt vừa bị bỏ -> về danh sách gốc.
+    if (root && !roots.includes(root)) {
+      setRoot(null);
+      setPath(null);
+      return;
+    }
+    // Vừa thêm gốc đầu tiên -> vào thẳng gốc đó.
+    if (!root && prevLen === 0 && roots.length === 1) {
+      setRoot(roots[0]!);
+      setPath(roots[0]!);
+    }
+  }, [roots, root]);
 
   useEffect(() => {
     if (!path) return;
@@ -86,22 +109,72 @@ export default function FolderTree({
   const goUp = useCallback(() => {
     if (!path || !root) return;
     const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (norm(path) === norm(root)) return;
+    // Ở tầng gốc: lên nữa là về danh sách thư mục gốc.
+    if (norm(path) === norm(root)) {
+      setRoot(null);
+      setPath(null);
+      return;
+    }
     const parent = norm(path).split("/").slice(0, -1).join("/") || root;
     setPath(parent);
   }, [path, root]);
 
+  const header = (
+    <div className="ft-head">
+      <h1>Thư mục</h1>
+      <button className="btn" onClick={onAddFolder}>
+        Thêm thư mục
+      </button>
+    </div>
+  );
+
+  // Danh sách thư mục gốc.
   if (!root) {
     return (
       <div className="ft-wrap">
-        <h1>Thư mục</h1>
-        <p className="ft-empty">
-          Chưa chọn thư mục truyện. Chọn thư mục gốc (ví dụ: Truyện tranh),
-          rồi duyệt từng tầng thư mục con để mở sách.
-        </p>
-        <button className="btn" onClick={onPickFolder}>
-          Chọn thư mục truyện
-        </button>
+        {header}
+        {roots.length === 0 ? (
+          <>
+            <p className="ft-empty">
+              Chưa chọn thư mục truyện. Thêm thư mục gốc (ví dụ: Truyện
+              tranh), rồi duyệt từng tầng thư mục con để mở sách. Thêm bao
+              nhiêu gốc cũng được.
+            </p>
+            <button className="btn" onClick={onAddFolder}>
+              Thêm thư mục truyện
+            </button>
+          </>
+        ) : (
+          <div className="ft-list">
+            <div className="ft-group">Thư mục gốc · {roots.length}</div>
+            {roots.map((r) => (
+              <div key={r} className="ft-row ft-root">
+                <button
+                  className="ft-root-main"
+                  onClick={() => {
+                    setRoot(r);
+                    setPath(r);
+                  }}
+                >
+                  <span className="ft-ico">📁</span>
+                  <span className="ft-root-text">
+                    <span className="ft-name">{baseName(r)}</span>
+                    <span className="ft-root-path">{r}</span>
+                  </span>
+                  <span className="ft-go">›</span>
+                </button>
+                <button
+                  className="ft-root-remove"
+                  title="Bỏ khỏi danh sách (không xóa file, không mất lịch sử)"
+                  aria-label={`Bỏ thư mục gốc ${baseName(r)} khỏi danh sách`}
+                  onClick={() => onRemoveFolder(r)}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
@@ -111,19 +184,12 @@ export default function FolderTree({
 
   return (
     <div className="ft-wrap">
-      <div className="ft-head">
-        <h1>Thư mục</h1>
-        <button className="btn" onClick={onPickFolder}>
-          Đổi thư mục gốc
-        </button>
-      </div>
+      {header}
 
       <div className="ft-crumbs">
-        {crumbs.length > 1 && (
-          <button className="ft-up" onClick={goUp} aria-label="Lên 1 tầng">
-            ← Lên
-          </button>
-        )}
+        <button className="ft-up" onClick={goUp} aria-label="Lên 1 tầng">
+          ← Lên
+        </button>
         {crumbs.map((c, i) => (
           <span key={c.path}>
             {i > 0 && <span className="ft-sep">/</span>}

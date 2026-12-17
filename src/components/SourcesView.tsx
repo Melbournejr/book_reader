@@ -8,7 +8,7 @@ import OpdsPanel from "./OpdsPanel";
 const TelegramPanel = lazy(() => import("./TelegramPanel"));
 
 interface Props {
-  localFolder: string | null;
+  localFolders: string[];
   localCount: number;
   onPickFolder: () => void;
   onOpenTelegramBook: (f: TelegramFile, client: TelegramClient) => void;
@@ -18,7 +18,7 @@ interface Props {
 /** Màn Nguồn sách (v0.3.0): 3 thẻ nguồn theo thiết kế — Telegram, OPDS,
  *  thư mục trên máy. Bấm Mở/Duyệt thì mở panel ngay dưới lưới thẻ. */
 export default function SourcesView({
-  localFolder,
+  localFolders,
   localCount,
   onPickFolder,
   onOpenTelegramBook,
@@ -87,19 +87,21 @@ export default function SourcesView({
           <span className="src-ic" style={{ background: "#4a3a20" }}>📁</span>
           <h3>Thư mục trên máy</h3>
           <p>
-            Sách đọc trực tiếp từ ổ cứng, không nhân bản. Đổi thư mục để quét
-            lại kệ.
+            Sách đọc trực tiếp từ ổ cứng, không nhân bản. Thêm bao nhiêu
+            thư mục gốc cũng được, kệ quét gộp tất cả.
           </p>
           <span className="src-status">
             <span className="dot" />
-            {localFolder ? `${localCount} cuốn` : "Chưa chọn thư mục"}
+            {localFolders.length > 0
+              ? `${localCount} cuốn · ${localFolders.length} thư mục gốc`
+              : "Chưa chọn thư mục"}
           </span>
           <div className="src-actions">
-            <button onClick={onPickFolder}>Đổi thư mục</button>
+            <button onClick={onPickFolder}>Thêm thư mục</button>
           </div>
-          {localFolder && (
-            <p className="muted" style={{ wordBreak: "break-all" }}>{localFolder}</p>
-          )}
+          {localFolders.map((f) => (
+            <p key={f} className="muted" style={{ wordBreak: "break-all" }}>{f}</p>
+          ))}
         </div>
 
         {openPanel === "telegram" && (
