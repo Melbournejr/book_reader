@@ -1,6 +1,6 @@
 //! EPUB: giải nén trong RAM, không bao giờ ghi file ra đĩa.
-//! Chỉ dùng parser chuỗi đơn giản (container.xml + content.opf + toc.ncx)
-//! để tránh thêm dependency XML nặng cho scaffold đầu tiên.
+//! Chỉ dùng parser chuỗi đơn giản (container.xml + content.opf + toc.ncx
+//! + nav.xhtml EPUB3) để tránh thêm dependency XML nặng.
 
 use serde::Serialize;
 use std::fs::File;
@@ -92,13 +92,120 @@ fn text_between(text: &str, open: &str, close: &str) -> Vec<String> {
     out
 }
 
+/// Bỏ thẻ HTML lồng nhau + giải mã entity thường gặp trong nhãn mục lục
+/// nav.xhtml (vd `<span>Chương 1</span> &amp; mở đầu` -> `Chương 1 & mở đầu`).
+fn clean_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in raw.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Mục lục EPUB3: manifest item có properties chứa "nav" -> nav.xhtml,
+/// lấy các <a href> trong <nav epub:type="toc"> (không có thì cả file).
+/// href giải theo thư mục chứa file nav (nav nằm cạnh opf thì trùng
+/// cách giải theo base của NCX). Trùng file (khác anchor) chỉ giữ mục đầu
+/// vì mô hình chương của app là theo file.
+fn nav_toc(path: &str, opf: &str, base: &str) -> Vec<Chapter> {
+    let nav_href = opf.split("<item ").skip(1).find_map(|s| {
+        let tag = s.split('>').next().unwrap_or(s);
+        let props = attr(tag, "properties")?;
+        if props.split_whitespace().any(|t| t == "nav") {
+            attr(tag, "href")
+        } else {
+            None
+        }
+    });
+    let Some(nav_href) = nav_href else {
+        return Vec::new();
+    };
+    let nav_path = if base.is_empty() {
+        nav_href.clone()
+    } else {
+        format!("{}/{}", base, nav_href)
+    };
+    let Ok(bytes) = read_zip_entry(path, &nav_path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // Chỉ lấy vùng nav mục lục nếu đánh dấu epub:type="toc", tránh lẫn
+    // nav landmarks/page-list.
+    let scope: &str = match text.find("epub:type=\"toc\"") {
+        Some(i) => {
+            let end = text[i..].find("</nav>").map(|j| i + j).unwrap_or(text.len());
+            &text[i..end]
+        }
+        None => &text,
+    };
+    let nav_dir = nav_path
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_default();
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut rest = scope;
+    while let Some(i) = rest.find("<a ") {
+        rest = &rest[i + 3..];
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[..gt];
+        let after = &rest[gt + 1..];
+        let Some(close) = after.find("</a>") else { break };
+        let label = clean_label(&after[..close]);
+        rest = &after[close + 4..];
+        let Some(href) = attr(tag, "href") else {
+            continue;
+        };
+        let clean = href.split('#').next().unwrap_or(&href).trim().to_string();
+        if clean.is_empty()
+            || clean.starts_with("http://")
+            || clean.starts_with("https://")
+            || clean.starts_with("mailto:")
+        {
+            continue;
+        }
+        let full = if nav_dir.is_empty() {
+            normalize_zip_path(&clean)
+        } else {
+            normalize_zip_path(&format!("{}/{}", nav_dir, clean))
+        };
+        if chapters.iter().any(|c: &Chapter| c.href == full) {
+            continue;
+        }
+        chapters.push(Chapter {
+            title: if label.is_empty() {
+                format!("Chương {}", chapters.len() + 1)
+            } else {
+                label
+            },
+            href: full,
+        });
+    }
+    chapters
+}
+
 pub fn toc(path: &str) -> Result<Vec<Chapter>, String> {
     let container = String::from_utf8_lossy(&read_zip_entry(path, "META-INF/container.xml")?).into_owned();
     let opf_path = attr(&container, "full-path").unwrap_or_else(|| "OEBPS/content.opf".to_string());
     let base = opf_path.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
     let opf = String::from_utf8_lossy(&read_zip_entry(path, &opf_path)?).into_owned();
 
-    // Ưu tiên toc.ncx (mục lục chuẩn), fallback: danh sách spine trong opf.
+    // Ưu tiên toc.ncx (mục lục chuẩn), rồi nav.xhtml EPUB3 (v0.3.23 —
+    // sách EPUB3 không có NCX trước đây rơi xuống spine, mất tên chương),
+    // cuối cùng mới là danh sách spine trong opf.
     let mut chapters: Vec<Chapter> = Vec::new();
     if let Some(ncx) = opf
         .split("media-type=\"application/x-dtbncx+xml\"")
@@ -125,6 +232,11 @@ pub fn toc(path: &str) -> Result<Vec<Chapter>, String> {
                 return Ok(chapters);
             }
         }
+    }
+
+    let nav = nav_toc(path, &opf, &base);
+    if !nav.is_empty() {
+        return Ok(nav);
     }
 
     // Fallback: manifest + spine.
