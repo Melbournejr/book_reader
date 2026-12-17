@@ -664,7 +664,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.23");
+    assert.equal(APP_VERSION, "0.3.24");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1059,14 +1059,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.23 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.24 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.23");
-    assert.equal(tauriCfg.version, "0.3.23");
-    assert.equal(APP_VERSION, "0.3.23");
+    assert.equal(pkg.version, "0.3.24");
+    assert.equal(tauriCfg.version, "0.3.24");
+    assert.equal(APP_VERSION, "0.3.24");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1936,6 +1936,18 @@ async function runAllTests() {
     assert.deepEqual(filterTocTitles(titles, "ĐÊM"), [1]);
     assert.deepEqual(filterTocTitles(titles, "3"), [2]);
     assert.deepEqual(filterTocTitles(titles, "khong co"), []);
+  });
+
+  // v0.3.24 — font chọn trong app thắng font cứng inline của EPUB.
+  check("v0.3.24 chosen font overrides inline EPUB font", () => {
+    const css = fs.readFileSync(
+      path.join(process.cwd(), "src", "styles.css"),
+      "utf8",
+    );
+    assert.ok(
+      css.includes(".epub-page *, .epub-measurer * { font-family: inherit !important; }"),
+      "epub descendants must inherit chosen font",
+    );
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
