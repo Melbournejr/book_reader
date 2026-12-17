@@ -196,6 +196,13 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.22 — màn Thư mục cuộn được (17/12/2026)
+Thiện báo màn Thư mục không kéo/lăn chuột được, không có thanh cuộn:
+khung `.ft-wrap` thiếu vùng cuộn (các màn khác dùng `.screen` có
+flex + min-height 0 + overflow-y auto), danh sách 32 thư mục dài hơn
+cửa sổ bị cắt cụt. Sửa `.ft-wrap` cuộn dọc như `.screen`; rà các màn
+còn lại không màn nào thiếu cuộn nữa. Test 31/31 nhóm.
+
 ### v0.3.21 — nhiều thư mục gốc trên máy (17/12/2026)
 Thiện hỏi thay vì "Đổi thư mục gốc" thì thêm thư mục được không. Trước
 đây app chỉ giữ 1 gốc, chọn thư mục mới là thay gốc cũ, sách thư mục cũ
