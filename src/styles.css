@@ -932,7 +932,10 @@ button.dir-prompt-close:hover:not(:disabled) {
 }
 
 /* ---- Màn "Thư mục" (v0.3.3): cây thư mục như Explorer ---- */
-.ft-wrap { padding: 20px 26px 32px; max-width: 860px; }
+/* v0.3.22: khung màn Thư mục phải tự cuộn như .screen — trước đây thiếu
+   flex/min-height/overflow nên danh sách dài hơn cửa sổ bị cắt cụt, lăn
+   chuột không đi, không có thanh cuộn. */
+.ft-wrap { flex: 1; min-height: 0; overflow-y: auto; width: 100%; box-sizing: border-box; padding: 20px 26px 32px; max-width: 860px; }
 .ft-wrap h1 { font-family: var(--font-serif); font-size: 26px; margin: 0 0 4px; }
 .ft-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .ft-crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; margin: 10px 0 14px; color: var(--muted); font-size: 13px; }
