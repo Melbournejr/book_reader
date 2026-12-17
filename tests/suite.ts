@@ -653,7 +653,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.21");
+    assert.equal(APP_VERSION, "0.3.22");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1048,14 +1048,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.21 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.22 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.21");
-    assert.equal(tauriCfg.version, "0.3.21");
-    assert.equal(APP_VERSION, "0.3.21");
+    assert.equal(pkg.version, "0.3.22");
+    assert.equal(tauriCfg.version, "0.3.22");
+    assert.equal(APP_VERSION, "0.3.22");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1833,6 +1833,23 @@ async function runAllTests() {
       merged.map((b) => b.name),
       ["A.mobi", "BR_vol01.mobi"],
     );
+  });
+
+  // v0.3.22 — màn Thư mục có vùng cuộn dọc như các màn khác.
+  check("v0.3.22 folder view scrolls like other screens", () => {
+    const css = fs.readFileSync(
+      path.join(process.cwd(), "src", "styles.css"),
+      "utf8",
+    );
+    const ftWrap = css.match(/\.ft-wrap \{([^}]*)\}/)?.[1] ?? "";
+    assert.ok(ftWrap.includes("flex: 1"), ".ft-wrap must flex within .main");
+    assert.ok(ftWrap.includes("min-height: 0"), ".ft-wrap must shrink to scroll");
+    assert.ok(
+      ftWrap.includes("overflow-y: auto"),
+      ".ft-wrap must scroll vertically",
+    );
+    const screen = css.match(/\.screen \{([^}]*)\}/)?.[1] ?? "";
+    assert.ok(screen.includes("overflow-y: auto"), ".screen scrolls");
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
