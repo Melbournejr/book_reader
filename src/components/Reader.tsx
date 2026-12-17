@@ -50,10 +50,27 @@ import {
   HighlightsSheet,
   MenuSheet,
   SearchSheet,
+  TocSheet,
   TypoSheet,
   type SheetKind,
 } from "./ReaderSheets";
 import { isComicFormat } from "../lib/spread";
+import { fontById, resolveFontId } from "../lib/fonts";
+import {
+  alignSub,
+  canPageStep,
+  colStride,
+  fracOfSub,
+  lastSpreadStart,
+  pageStep,
+  pagedStepTarget,
+  subCountFromScrollWidth,
+  subFromFrac,
+  textContentH,
+  textContentW,
+  TEXT_COL_GAP,
+  type PagedPos,
+} from "../lib/paginate";
 import {
   extractFullPageImageUrl,
   extractPageImageUrls,
@@ -93,6 +110,10 @@ interface CurlState {
   /** Nền từng bên trong lúc lật (tính sẵn cho đúng cú lật này, dọn cùng
    *  lúc với lá — mô hình bản web, thay cho curlTarget toàn cục). */
   base: { left: number | null; right: number | null };
+  /** v0.3.23: nen 2 ben cua cu lat trang con sach chu (mat dung san). */
+  baseFaces?: { left: ReactNode; right: ReactNode } | null;
+  /** Dich trang con cua cu lat nay, null = lat thuong. */
+  pagedTarget?: PagedPos | null;
 }
 
 /** Trạng thái một cú kéo lật đang diễn ra (đã mount lá). */
@@ -224,8 +245,21 @@ export default function Reader({
   // tranh > mặc định chung) qua resolveInitialRtl — Reader dùng thẳng
   // giá trị này, không tự tính lại.
   const initRtl = rtlDefault;
+  // v0.3.23: sach chu lat trang thi spread = dung chuong dang mo (khong
+  // ghep cap 2 chuong nhu che do cuon/truyen anh). Sach toan trang anh
+  // (manga EPUB/MOBI) giu mo hinh cu.
+  const initTextMode = initialSettings?.textMode ?? "paged";
+  const initPaged =
+    isTextBook &&
+    initTextMode === "paged" &&
+    !isImageBookPages(
+      format,
+      initialPages.filter((p): p is ReaderPage => p !== null).slice(0, 6),
+    );
   const [spread, setSpread] = useState(() =>
-    spreadStartForPage(startPage, initTwoPage, initRtl, total),
+    initPaged
+      ? Math.max(0, Math.min(total - 1, startPage))
+      : spreadStartForPage(startPage, initTwoPage, initRtl, total),
   );
   const [twoPage, setTwoPage] = useState(initTwoPage);
   const [rtl, setRtl] = useState(initRtl);
@@ -293,10 +327,31 @@ export default function Reader({
   // ---- v0.3.0: chữ & nền trang (sách chữ) — nhớ theo từng cuốn ----
   const [fontSize, setFontSize] = useState(initialSettings?.fontSize ?? 15.5);
   const [lineHeight, setLineHeight] = useState(initialSettings?.lineHeight ?? 1.78);
-  const [fontSans, setFontSans] = useState(initialSettings?.fontSans ?? false);
+  const [fontId, setFontId] = useState(() => resolveFontId(initialSettings));
+  const [textMode, setTextMode] = useState<"paged" | "scroll">(initTextMode);
   const [pageTheme, setPageTheme] = useState<"light" | "paper" | "night">(
     initialSettings?.pageTheme ?? "light",
   );
+
+  // v0.3.23: vi tri trang con trong chuong (che do lat trang sach chu).
+  // fracRef = vi tri tuong doi 0..1 de chia lai trang (doi font/co/cua
+  // so) van giu dung cho; textPos luu theo cuon de mo lai dung cho.
+  const [subPage, setSubPage] = useState(0);
+  const [subCount, setSubCount] = useState(1);
+  const [textPos, setTextPos] = useState<{ chapter: number; frac: number } | null>(
+    initialSettings?.textPos ?? null,
+  );
+  const fracRef = useRef(
+    initialSettings?.textPos && initialSettings.textPos.chapter === startPage
+      ? initialSettings.textPos.frac
+      : 0,
+  );
+  const subRef = useRef(0);
+  const subCountRef = useRef(1);
+  const countsCacheRef = useRef(new Map<string, number>());
+  const [measureTick, setMeasureTick] = useState(0);
+  const pendingLandingRef = useRef<{ chapter: number; sub: number | "last" } | null>(null);
+  const pagedAnimTargetRef = useRef<PagedPos | null>(null);
 
   // ---- P1: cắt lề (chỉ trang ảnh) ----
   const [crop, setCrop] = useState<CropMargins>(initialSettings?.crop ?? NO_CROP);
@@ -471,7 +526,21 @@ export default function Reader({
   curRef.current = cur;
   // Trang ở mỗi bên của spread hiện tại (RTL: trang đọc trước nằm bên
   // PHẢI, trang sau bên TRÁI).
-  const curSides = spreadSides(cur, twoPage, rtl, total);
+  const sampledPages: ReaderPage[] = [];
+  if (cacheVersion >= 0) {
+    for (const p of cacheRef.current.values()) {
+      sampledPages.push(p);
+      if (sampledPages.length >= 6) break;
+    }
+  }
+  const isFullPageImageBook = isImageBookPages(format, sampledPages);
+  // v0.3.23: sach chu o che do lat trang that (khong phai sach toan anh).
+  const pagedActive = isTextBook && textMode === "paged" && !isFullPageImageBook;
+  const pagedRef = useRef(pagedActive);
+  pagedRef.current = pagedActive;
+  const curSides = pagedActive
+    ? { left: cur, right: cur }
+    : spreadSides(cur, twoPage, rtl, total);
   // v0.3.8: nền hiển thị trong lúc lật tính sẵn cho đúng cú lật đó
   // (curl.base — mô hình bản web) và dọn cùng lúc với lá; không lật
   // thì nền bằng spread hiện tại. Trước đây dùng curlTarget toàn cục
@@ -487,14 +556,6 @@ export default function Reader({
 
   // Nhận diện truyện tranh HOẶC MOBI/EPUB có các trang là ảnh toàn trang (manga).
   // cacheVersion đảm bảo đánh giá lại khi các trang mẫu đầu tiên vừa nạp xong.
-  const sampledPages: ReaderPage[] = [];
-  if (cacheVersion >= 0) {
-    for (const p of cacheRef.current.values()) {
-      sampledPages.push(p);
-      if (sampledPages.length >= 6) break;
-    }
-  }
-  const isFullPageImageBook = isImageBookPages(format, sampledPages);
   const showDirectionChoice = isComic || isFullPageImageBook;
 
   // Hỏi chiều đọc đúng 1 lần khi mở sách manga/truyện ảnh chưa từng lưu chiều đọc.
@@ -527,7 +588,7 @@ export default function Reader({
   const curRightIsImg = Boolean(
     curRight && (curRight.isImage || isFullPageImageHtml(curRight.content)),
   );
-  const useAspectSlots = Boolean(curLeftIsImg || curRightIsImg || showDirectionChoice);
+  const useAspectSlots = !pagedActive && Boolean(curLeftIsImg || curRightIsImg || showDirectionChoice);
   const leftAspect =
     curSides.left !== null ? (aspectRef.current.get(curSides.left) ?? 0.72) : null;
   const rightAspect =
@@ -545,6 +606,103 @@ export default function Reader({
   });
   const { naturalW, fitScale, scale, leftSlotW, rightSlotW } = layout;
   const zoomedBeyondFit = zoom > 1.02;
+
+  // ---- v0.3.23: do so trang con cua 1 chuong sach chu ----
+  // Slot sach chu chia deu naturalW; khung chu = slot tru le 34px moi ben,
+  // cao = baseH tru le tren/duoi. Phan tu do an dung dung typography +
+  // khung do, noi dung chay CSS columns nhu trang that.
+  const textSlotW = twoPage ? naturalW / 2 : naturalW;
+  const contentW = textContentW(textSlotW);
+  const contentH = textContentH(baseH);
+  const measureKey = `${fontId}|${fontSize}|${lineHeight}|${contentW}|${contentH}`;
+  const measureChapter = useCallback(
+    (chapter: number): number | null => {
+      const page = cacheRef.current.get(chapter);
+      if (!page || page.isImage) return null;
+      const key = `${chapter}|${measureKey}`;
+      const hit = countsCacheRef.current.get(key);
+      if (hit !== undefined) return hit;
+      const host = spreadRef.current ?? document.body;
+      const el = document.createElement("div");
+      el.className = "epub-measurer";
+      el.style.width = `${contentW}px`;
+      el.style.height = `${contentH}px`;
+      el.style.fontFamily = fontById(fontId).family;
+      el.style.fontSize = `${fontSize}px`;
+      el.style.lineHeight = String(lineHeight);
+      el.style.setProperty("--text-content-h", `${contentH}px`);
+      const cols = document.createElement("div");
+      cols.style.height = "100%";
+      cols.style.columnWidth = `${contentW}px`;
+      cols.style.columnGap = `${TEXT_COL_GAP}px`;
+      cols.style.columnFill = "auto";
+      cols.innerHTML = page.content;
+      el.appendChild(cols);
+      host.appendChild(el);
+      const count = subCountFromScrollWidth(cols.scrollWidth, contentW);
+      el.remove();
+      countsCacheRef.current.set(key, count);
+      return count;
+    },
+    [measureKey, contentW, contentH, fontId, fontSize, lineHeight],
+  );
+
+  // Font dong goi nap xong thi do lai (do luc font chua nap se sai so cot).
+  useEffect(() => {
+    let alive = true;
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (!fonts) return;
+    void fonts
+      .load(`16px "${fontById(fontId).label}"`)
+      .catch(() => {})
+      .then(() => fonts.ready)
+      .then(() => {
+        if (!alive) return;
+        countsCacheRef.current.clear();
+        setMeasureTick((t) => t + 1);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [fontId]);
+
+  // Do chuong hien tai + dat trang con: dich cho san (nhay chuong) thang,
+  // con lai theo frac da nho (mo lai / doi font / co chu / cua so).
+  useEffect(() => {
+    if (!pagedActive) return;
+    let alive = true;
+    void (async () => {
+      await ensure([cur - 1, cur, cur + 1]);
+      if (!alive || busyRef.current) return;
+      const count = measureChapter(cur);
+      if (count === null) return;
+      const step = pageStep(twoPage);
+      const pending = pendingLandingRef.current;
+      let sub: number;
+      if (pending && pending.chapter === cur) {
+        sub =
+          pending.sub === "last"
+            ? lastSpreadStart(count, step)
+            : alignSub(pending.sub, count, step);
+        pendingLandingRef.current = null;
+      } else {
+        sub = subFromFrac(fracRef.current, count, step);
+      }
+      subRef.current = sub;
+      subCountRef.current = count;
+      fracRef.current = fracOfSub(sub, count);
+      setSubPage(sub);
+      setSubCount(count);
+      setTextPos({ chapter: cur, frac: fracRef.current });
+    })();
+    return () => {
+      alive = false;
+    };
+    // ensure/measureChapter on dinh theo deps cua chung; cacheVersion de
+    // do lai khi chuong vua nap xong.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pagedActive, cur, twoPage, measureKey, measureTick, cacheVersion]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -639,14 +797,16 @@ export default function Reader({
             rtl,
             fontSize,
             lineHeight,
-            fontSans,
+            fontId,
+            textMode,
+            textPos: textPos ?? undefined,
             pageTheme,
             ...overrides,
           }),
         )
         .catch(() => {});
     },
-    [settingsKey, zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontSans, pageTheme],
+    [settingsKey, zoom, fit, crop, twoPage, rtl, fontSize, lineHeight, fontId, textMode, textPos, pageTheme],
   );
 
   useEffect(() => {
@@ -885,7 +1045,7 @@ export default function Reader({
       );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur, isTextBook, highlights]);
+  }, [cur, isTextBook, highlights, subPage, pagedActive]);
 
   // LOOKAHEAD chủ động (50ms sau khi yên): nạp + giải mã trước spread hiện tại
   // + 2 spread tới + 1 spread lui (cả trang ảnh thuần lẫn ảnh trong HTML MOBI/EPUB)
@@ -956,7 +1116,17 @@ export default function Reader({
         })(),
         8000,
       );
-      setSpread(spreadStartForPage(n, twoPage, rtl, total));
+      if (pagedRef.current) {
+        // Nhay chuong o che do lat trang: dap dau chuong (tim/gach chan
+        // se chinh trang con sau khi danh dau hien ra).
+        pendingLandingRef.current = { chapter: n, sub: 0 };
+        fracRef.current = 0;
+        subRef.current = 0;
+        setSubPage(0);
+        setSpread(n);
+      } else {
+        setSpread(spreadStartForPage(n, twoPage, rtl, total));
+      }
       onProgress(n, total);
       setSheet(null);
     },
@@ -984,6 +1154,43 @@ export default function Reader({
   }, [jumpRequest]);
 
   // Đánh dấu lần xuất hiện đầu tiên của từ tìm trong trang vừa nhảy tới.
+  // v0.3.23: dua trang con chua 1 dau (tim kiem/gach chan/TTS) vao tam
+  // nhin o che do lat trang: do vi tri dau trong .epub-cols -> cot nao.
+  const locateMarkSub = useCallback(
+    (mark: HTMLElement) => {
+      const cols = mark.closest(".epub-cols") as HTMLElement | null;
+      if (!cols) return;
+      const colsRect = cols.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      const absX = (markRect.left - colsRect.left) / (scale || 1);
+      const count = measureChapter(curRef.current) ?? subCountRef.current;
+      const sub = alignSub(Math.round(absX / colStride(contentW)), count, pageStep(twoPage));
+      subRef.current = sub;
+      subCountRef.current = count;
+      fracRef.current = fracOfSub(sub, count);
+      setSubPage(sub);
+      setSubCount(count);
+      setTextPos({ chapter: curRef.current, frac: fracRef.current });
+    },
+    [scale, contentW, measureChapter, twoPage],
+  );
+  const locateMarkSubRef = useRef(locateMarkSub);
+  locateMarkSubRef.current = locateMarkSub;
+
+  // Nhay toi gach chan o che do lat trang: cho mark hien ra roi dinh vi cot.
+  const [pendingHighlightId, setPendingHighlightId] = useState<number | null>(null);
+  useEffect(() => {
+    if (pendingHighlightId === null || !pagedActive) return;
+    const t = requestAnimationFrame(() => {
+      const mark = spreadRef.current?.querySelector(
+        `mark.hl[data-id="${pendingHighlightId}"]`,
+      ) as HTMLElement | null;
+      if (mark) locateMarkSubRef.current(mark);
+      setPendingHighlightId(null);
+    });
+    return () => cancelAnimationFrame(t);
+  }, [pendingHighlightId, cur, pagedActive, highlights]);
+
   useEffect(() => {
     if (!pendingMark) return;
     const t = requestAnimationFrame(() => {
@@ -992,7 +1199,11 @@ export default function Reader({
       ) as HTMLElement | null;
       if (el) {
         const mark = markSearchHit(el, pendingMark.query);
-        mark?.scrollIntoView({ block: "center" });
+        if (mark && pagedRef.current) {
+          locateMarkSubRef.current(mark);
+        } else {
+          mark?.scrollIntoView({ block: "center" });
+        }
       }
       setPendingMark(null);
     });
@@ -1077,6 +1288,10 @@ export default function Reader({
       if (!el) return;
       const end = markTtsSentence(el, sentence, ttsEndRef.current);
       if (end !== null) ttsEndRef.current = end;
+      if (pagedRef.current) {
+        const mark = el.querySelector("mark.tts-current") as HTMLElement | null;
+        if (mark) locateMarkSubRef.current(mark);
+      }
     },
     [isTextBook],
   );
@@ -1117,7 +1332,15 @@ export default function Reader({
           const next = p + 1;
           if (next < total) {
             ttsAutoRef.current = true;
-            setSpread(spreadStartForPage(next, twoPage, rtl, total));
+            if (pagedRef.current) {
+              pendingLandingRef.current = { chapter: next, sub: 0 };
+              fracRef.current = 0;
+              subRef.current = 0;
+              setSubPage(0);
+              setSpread(next);
+            } else {
+              setSpread(spreadStartForPage(next, twoPage, rtl, total));
+            }
             onProgress(next, total);
             setTimeout(() => {
               ttsAutoRef.current = false;
@@ -1270,6 +1493,7 @@ export default function Reader({
   const cancelFlip = useCallback(() => {
     busyRef.current = false;
     animTargetRef.current = null;
+    pagedAnimTargetRef.current = null;
     stopTween();
     cancelPendingPoint();
     dragRef.current = null;
@@ -1488,6 +1712,186 @@ export default function Reader({
     resetViewportScroll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [immersive]);
+  // ---- v0.3.23: lat trang con sach chu (CurlLeaf san co) ----
+  const renderPagedFaceRef = useRef<
+    (chapter: number, sub: number, count: number, forLeaf?: boolean) => ReactNode
+  >(() => null);
+
+  const finishPagedFlip = useCallback(
+    (target: PagedPos, targetCount: number) => {
+      busyRef.current = false;
+      animTargetRef.current = null;
+      pagedAnimTargetRef.current = null;
+      cancelPendingPoint();
+      curRef.current = target.chapter;
+      subRef.current = target.sub;
+      subCountRef.current = targetCount;
+      fracRef.current = fracOfSub(target.sub, targetCount);
+      setSpread(target.chapter);
+      setSubPage(target.sub);
+      setSubCount(targetCount);
+      setTextPos({ chapter: target.chapter, frac: fracRef.current });
+      onProgress(target.chapter, total);
+      setCurl(null);
+      leafFacesRef.current = null;
+      flushDeferredUpdates();
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        /* bo qua */
+      }
+    },
+    [cancelPendingPoint, onProgress, total, flushDeferredUpdates],
+  );
+
+  const pagedFlip = useCallback(
+    async (dir: 1 | -1) => {
+      let fromChapter = curRef.current;
+      let fromSub = subRef.current;
+      if (busyRef.current) {
+        // Bam lien tuc: chot cu dang bay roi noi tiep (nhu startFlip).
+        const committed = pagedAnimTargetRef.current;
+        if (dragRef.current || !committed) return;
+        stopTween();
+        cancelPendingPoint();
+        const cCount = measureChapter(committed.chapter) ?? subCountRef.current;
+        finishPagedFlip(committed, cCount);
+        fromChapter = committed.chapter;
+        fromSub = committed.sub;
+      }
+      const count = measureChapter(fromChapter) ?? subCountRef.current;
+      const step = pageStep(twoPage);
+      const crosses =
+        dir === 1 ? fromSub + step >= count : fromSub - step < 0;
+      if (crosses) {
+        const destChapter = fromChapter + dir;
+        if (destChapter < 0 || destChapter >= total) return;
+        busyRef.current = true;
+        await ensure([destChapter]);
+        const destPage = cacheRef.current.get(destChapter);
+        if (destPage) await decodeImages([destChapter], [destPage]);
+        busyRef.current = false;
+        if (curRef.current !== fromChapter) return;
+      }
+      const prevCount =
+        dir === -1 && crosses ? measureChapter(fromChapter - 1) : null;
+      const target = pagedStepTarget(
+        { chapter: fromChapter, sub: fromSub },
+        dir,
+        count,
+        prevCount,
+        twoPage,
+        total,
+      );
+      if (!target) return;
+      const targetCount =
+        target.chapter === fromChapter
+          ? count
+          : (measureChapter(target.chapter) ?? 1);
+      if (!ttsAutoRef.current) stopTtsRef.current();
+      if (
+        zoomedBeyondFit ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        finishPagedFlip(target, targetCount);
+        return;
+      }
+      const face = renderPagedFaceRef.current;
+      const blank = <div className="page-face" />;
+      let front: ReactNode;
+      let back: ReactNode;
+      let baseFaces: { left: ReactNode; right: ReactNode };
+      if (twoPage && dir === 1) {
+        front = fromSub + 1 < count ? face(fromChapter, fromSub + 1, count, true) : blank;
+        back = face(target.chapter, target.sub, targetCount, true);
+        baseFaces = {
+          left: face(fromChapter, fromSub, count),
+          right:
+            target.sub + 1 < targetCount
+              ? face(target.chapter, target.sub + 1, targetCount)
+              : blank,
+        };
+      } else if (twoPage && dir === -1) {
+        front = face(fromChapter, fromSub, count, true);
+        back =
+          target.sub + 1 < targetCount
+            ? face(target.chapter, target.sub + 1, targetCount, true)
+            : blank;
+        baseFaces = {
+          left: face(target.chapter, target.sub, targetCount),
+          right:
+            fromSub + 1 < count ? face(fromChapter, fromSub + 1, count) : blank,
+        };
+      } else {
+        front = face(fromChapter, fromSub, count, true);
+        back = face(target.chapter, target.sub, targetCount, true);
+        baseFaces = { left: face(target.chapter, target.sub, targetCount), right: blank };
+      }
+      const cellW = twoPage ? naturalW / 2 : naturalW;
+      const cellX = twoPage && dir === 1 ? cellW : 0;
+      const spineLeft = dir === 1;
+      const { grab, mirror } = curlAnchors(cellX, cellW, spineLeft, baseH, baseH / 2);
+      const ctrl = curlArcControl(grab, mirror, baseH, 0.045 * cellW);
+      const path = (k: number) => quadBezier(grab, ctrl, mirror, k);
+      busyRef.current = true;
+      animTargetRef.current = target.chapter;
+      pagedAnimTargetRef.current = target;
+      leafFacesRef.current = { front, back };
+      setCurl({
+        front: fromChapter,
+        back: target.chapter,
+        cellX,
+        cellW,
+        grab,
+        mirror,
+        point: path(FLIP_MOUNT_K),
+        next: target.chapter,
+        dir,
+        base: { left: fromChapter, right: target.chapter },
+        baseFaces,
+        pagedTarget: target,
+      });
+      cancelTweenRef.current = tweenPoint(
+        FLIP_MS,
+        easeInOutCubic,
+        path,
+        applyPoint,
+        () => {
+          cancelTweenRef.current = null;
+          finishPagedFlip(target, targetCount);
+        },
+        0,
+        FLIP_MOUNT_T,
+      );
+    },
+    [
+      twoPage,
+      total,
+      naturalW,
+      baseH,
+      zoomedBeyondFit,
+      measureChapter,
+      ensure,
+      decodeImages,
+      applyPoint,
+      finishPagedFlip,
+      stopTween,
+      cancelPendingPoint,
+      setCurl,
+    ],
+  );
+  const pagedFlipRef = useRef(pagedFlip);
+  pagedFlipRef.current = pagedFlip;
+
+  /** Lat trang theo che do hien tai (phim/mep/nut/cham nhe dung chung). */
+  const flipDir = useCallback(
+    (dir: 1 | -1) => {
+      if (pagedRef.current) void pagedFlipRef.current(dir);
+      else startFlip(dir);
+    },
+    [startFlip],
+  );
+
   useEffect(() => {
     cancelFlip();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1628,8 +2032,8 @@ export default function Reader({
         openSheet("search");
         return;
       }
-      if (e.key === "ArrowRight") startFlip(rtl ? -1 : 1);
-      else if (e.key === "ArrowLeft") startFlip(rtl ? 1 : -1);
+      if (e.key === "ArrowRight") flipDir(pagedRef.current ? 1 : rtl ? -1 : 1);
+      else if (e.key === "ArrowLeft") flipDir(pagedRef.current ? -1 : rtl ? 1 : -1);
       else if (e.key === "f" || e.key === "F") {
         if (immersive) void exitImmersive();
         else void enterImmersive();
@@ -1656,7 +2060,7 @@ export default function Reader({
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startFlip, rtl, sheet, directionPromptOpen, immersive, pendingSelection, toggleBookmark, openSheet, persistSettingsNow]);
+  }, [startFlip, flipDir, rtl, sheet, directionPromptOpen, immersive, pendingSelection, toggleBookmark, openSheet, persistSettingsNow]);
 
   const toggleImmersive = () => {
     if (immersive) void exitImmersive();
@@ -1665,8 +2069,25 @@ export default function Reader({
 
   const toggleTwoPage = () => {
     const next = !twoPage;
+    cancelFlip();
     setTwoPage(next);
-    setSpread(spreadStartForPage(cur, next, rtl, total));
+    if (!pagedActive) {
+      setSpread(spreadStartForPage(cur, next, rtl, total));
+    }
+    // Lat trang: giu chuong + frac, hieu ung do se can lai trang con.
+  };
+
+  const applyTextMode = (mode: "paged" | "scroll") => {
+    if (mode === textMode) return;
+    cancelFlip();
+    setTextMode(mode);
+    if (mode === "paged") {
+      fracRef.current =
+        textPos && textPos.chapter === cur ? textPos.frac : 0;
+      setSpread(cur);
+    } else {
+      setSpread(spreadStartForPage(cur, twoPage, rtl, total));
+    }
   };
 
   const applyRtlDirection = useCallback(
@@ -1722,8 +2143,12 @@ export default function Reader({
     // bấm/kéo vào bìa phải sẽ mở sách tiến vào trang 1 thay vì lùi vô hiệu.
     const effDir: 1 | -1 =
       twoPage && rtl && cur === 0 && slot === "right" ? 1 : dir;
-    const resolved = resolveVisualFlip(cur, effDir);
-    if (!resolved) return;
+    if (pagedActive) {
+      if (!canPageStep({ chapter: cur, sub: subRef.current }, effDir, subCountRef.current, total)) return;
+    } else {
+      const resolved = resolveVisualFlip(cur, effDir);
+      if (!resolved) return;
+    }
     pendingDragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -1972,7 +2397,7 @@ export default function Reader({
       // nút hẹp ở mép mới lật được. v0.3.9: áp dụng cả cho trang chữ
       // (chạm nhẹ vào trang chữ cũng lật; kéo chữ vẫn bôi đen).
       try { window.getSelection()?.removeAllRanges(); } catch { /* bỏ qua */ }
-      startFlip(p.dir);
+      flipDir(p.dir);
       return;
     }
     // Kéo 8–9px: chưa đủ ngưỡng kéo lật, cũng không còn là chạm nhẹ
@@ -1997,6 +2422,18 @@ export default function Reader({
   // Bôi đen chữ trong chương (chỉ sách chữ): thả chuột xong thì hiện thanh lưu gạch chân.
   const onSpreadMouseUp = () => {
     if (!isTextBook) return;
+    if (pagedActive) {
+      const faces = spreadRef.current?.querySelectorAll(
+        `.epub-page[data-page="${cur}"]`,
+      );
+      faces?.forEach((el) => {
+        const sel = selectionOffsets(el as HTMLElement);
+        if (sel && sel.text.trim().length > 0) {
+          setPendingSelection({ ...sel, page: cur });
+        }
+      });
+      return;
+    }
     for (const p of [cur, cur + 1]) {
       const el = spreadRef.current?.querySelector(
         `.epub-page[data-page="${p}"]`,
@@ -2129,9 +2566,52 @@ export default function Reader({
   };
   renderFaceRef.current = renderFace;
 
+  // v0.3.23: 1 mat trang con cua chuong sach chu (cot thu `sub`).
+  const renderPagedFace = (
+    chapter: number,
+    sub: number,
+    count: number,
+    forLeaf = false,
+  ) => {
+    const p = cacheRef.current.get(chapter);
+    if (!p) {
+      return (
+        <div key={`${chapter}-${sub}`} className="page-face page-loading">
+          Đang tải chương…
+        </div>
+      );
+    }
+    if (p.isImage || extractFullPageImageUrl(p)) {
+      return renderFace(p, false, chapter, forLeaf);
+    }
+    return (
+      <div key={`${chapter}-${sub}`} className="page-face">
+        <div
+          className={`epub-page paged${forLeaf ? " leaf-copy" : ""}`}
+          data-page={forLeaf ? undefined : chapter}
+          data-sub={sub}
+        >
+          <div
+            className="epub-cols"
+            style={{
+              columnWidth: contentW,
+              columnGap: TEXT_COL_GAP,
+              transform: `translateX(${-sub * colStride(contentW)}px)`,
+            }}
+            dangerouslySetInnerHTML={{ __html: p.content }}
+          />
+        </div>
+        <div className="page-num">
+          {sub + 1} / {count}
+        </div>
+      </div>
+    );
+  };
+  renderPagedFaceRef.current = renderPagedFace;
+
   // Đánh dấu ở 1 trong 2 trang của spread đang mở thì hiện ★.
   const bookmarkedHere = bookmarks.some(
-    (b) => b.page === cur || (twoPage && b.page === cur + 1),
+    (b) => b.page === cur || (!pagedActive && twoPage && b.page === cur + 1),
   );
 
   // Thanh trượt dưới (v0.3.4): kéo chỉ đổi vị trí hiển thị, thả ra mới
@@ -2159,7 +2639,15 @@ export default function Reader({
       })(),
       8000,
     );
-    setSpread(spreadStartForPage(n, twoPage, rtl, total));
+    if (pagedRef.current) {
+      pendingLandingRef.current = { chapter: n, sub: 0 };
+      fracRef.current = 0;
+      subRef.current = 0;
+      setSubPage(0);
+      setSpread(n);
+    } else {
+      setSpread(spreadStartForPage(n, twoPage, rtl, total));
+    }
     onProgress(n, total);
   }, [sliderVal, cur, twoPage, rtl, total, ensure, decodeImages, onProgress, cancelFlip]);
 
@@ -2178,11 +2666,21 @@ export default function Reader({
           <div className="rbar-title">
             <div className="t">{title}</div>
             <div className="s">
-              Trang {cur + 1}
-              {twoPage && shownSides.left !== null && shownSides.right !== null
-                ? `–${cur + 2}`
-                : ""}{" "}
-              / {total}
+              {pagedActive ? (
+                <>
+                  Chương {cur + 1} / {total} · trang {subPage + 1}
+                  {twoPage && subPage + 1 < subCount ? `–${subPage + 2}` : ""} /{" "}
+                  {subCount}
+                </>
+              ) : (
+                <>
+                  Trang {cur + 1}
+                  {twoPage && shownSides.left !== null && shownSides.right !== null
+                    ? `–${cur + 2}`
+                    : ""}{" "}
+                  / {total}
+                </>
+              )}
               {bookmarkedHere ? " · ★" : ""}
             </div>
           </div>
@@ -2310,8 +2808,14 @@ export default function Reader({
         <button
           type="button"
           className="nav-zone left"
-          onClick={() => startFlip(rtl ? 1 : -1)}
-          disabled={rtl ? nextSpread === null : prevSpread === null}
+          onClick={() => flipDir(pagedActive ? -1 : rtl ? 1 : -1)}
+          disabled={
+            pagedActive
+              ? !canPageStep({ chapter: cur, sub: subPage }, -1, subCount, total)
+              : rtl
+                ? nextSpread === null
+                : prevSpread === null
+          }
           aria-label={rtl ? "Trang sau" : "Trang trước"}
         >
           <svg
@@ -2331,8 +2835,14 @@ export default function Reader({
         <button
           type="button"
           className="nav-zone right"
-          onClick={() => startFlip(rtl ? -1 : 1)}
-          disabled={rtl ? prevSpread === null : nextSpread === null}
+          onClick={() => flipDir(pagedActive ? 1 : rtl ? -1 : 1)}
+          disabled={
+            pagedActive
+              ? !canPageStep({ chapter: cur, sub: subPage }, 1, subCount, total)
+              : rtl
+                ? prevSpread === null
+                : nextSpread === null
+          }
           aria-label={rtl ? "Trang trước" : "Trang sau"}
         >
           <svg
@@ -2403,7 +2913,7 @@ export default function Reader({
             }}
           >
             <div
-              className={`spread theme-${pageTheme}${fontSans ? " font-sans" : ""}${useAspectSlots ? " img-book" : ""}`}
+              className={`spread theme-${pageTheme}${useAspectSlots ? " img-book" : ""}`}
               ref={spreadRef}
               style={{
                 width: naturalW,
@@ -2416,51 +2926,88 @@ export default function Reader({
                 transformOrigin: "top left",
                 "--rfs": `${fontSize}px`,
                 "--rlh": String(lineHeight),
+                "--reader-font": fontById(fontId).family,
+                "--text-content-h": `${contentH}px`,
               } as React.CSSProperties}
               onMouseUp={onSpreadMouseUp}
             >
               {/* Trang nền bên trái (null = bên trống, vd bìa manga RTL).
                   v0.3.8: slot có key theo chỉ số trang — đổi trang thì
                   mount node mới, không tái dùng node cũ (xem renderFace). */}
-              {leftIndex === null ? (
-                <div
-                  key="empty-left"
-                  className="page-slot left empty"
-                  style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
-                />
-              ) : (
-                <div
-                  key={leftIndex}
-                  className={`page-slot ${twoPage ? "left" : "single"}${extractFullPageImageUrl(left) ? " img" : ""}${bookmarks.some((b) => b.page === leftIndex) ? " bookmarked" : ""}`}
-                  style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
-                  onPointerDown={(e) => onPointerDown(e, rtl ? 1 : -1, "left")}
-                  onPointerMove={onPointerMove}
-                  onPointerUp={onPointerUp}
-                  onPointerCancel={onPointerCancel}
-                >
-                  {renderFace(left, false, leftIndex)}
-                </div>
-              )}
-              {twoPage &&
-                (rightIndex === null ? (
+              {pagedActive ? (
+                <>
                   <div
-                    key="empty-right"
-                    className="page-slot right empty"
-                    style={useAspectSlots ? { flex: "none", width: rightSlotW } : undefined}
-                  />
-                ) : (
-                  <div
-                    key={rightIndex}
-                    className={`page-slot right${extractFullPageImageUrl(right) ? " img" : ""}${bookmarks.some((b) => b.page === rightIndex) ? " bookmarked" : ""}`}
-                    style={useAspectSlots ? { flex: "none", width: rightSlotW } : undefined}
-                    onPointerDown={(e) => onPointerDown(e, rtl ? -1 : 1, "right")}
+                    key={`paged-left-${cur}-${subPage}`}
+                    className={`page-slot ${twoPage ? "left" : "single"}${bookmarks.some((b) => b.page === cur) ? " bookmarked" : ""}`}
+                    onPointerDown={(e) => onPointerDown(e, -1, "left")}
                     onPointerMove={onPointerMove}
                     onPointerUp={onPointerUp}
                     onPointerCancel={onPointerCancel}
                   >
-                    {renderFace(right, false, rightIndex)}
+                    {curl?.baseFaces
+                      ? curl.baseFaces.left
+                      : renderPagedFace(cur, subPage, subCount)}
                   </div>
-                ))}
+                  {twoPage && (
+                    <div
+                      key={`paged-right-${cur}-${subPage}`}
+                      className="page-slot right"
+                      onPointerDown={(e) => onPointerDown(e, 1, "right")}
+                      onPointerMove={onPointerMove}
+                      onPointerUp={onPointerUp}
+                      onPointerCancel={onPointerCancel}
+                    >
+                      {curl?.baseFaces
+                        ? curl.baseFaces.right
+                        : subPage + 1 < subCount
+                          ? renderPagedFace(cur, subPage + 1, subCount)
+                          : null}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                {leftIndex === null ? (
+                  <div
+                    key="empty-left"
+                    className="page-slot left empty"
+                    style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
+                  />
+                ) : (
+                  <div
+                    key={leftIndex}
+                    className={`page-slot ${twoPage ? "left" : "single"}${extractFullPageImageUrl(left) ? " img" : ""}${bookmarks.some((b) => b.page === leftIndex) ? " bookmarked" : ""}`}
+                    style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
+                    onPointerDown={(e) => onPointerDown(e, rtl ? 1 : -1, "left")}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={onPointerUp}
+                    onPointerCancel={onPointerCancel}
+                  >
+                    {renderFace(left, false, leftIndex)}
+                  </div>
+                )}
+                {twoPage &&
+                  (rightIndex === null ? (
+                    <div
+                      key="empty-right"
+                      className="page-slot right empty"
+                      style={useAspectSlots ? { flex: "none", width: rightSlotW } : undefined}
+                    />
+                  ) : (
+                    <div
+                      key={rightIndex}
+                      className={`page-slot right${extractFullPageImageUrl(right) ? " img" : ""}${bookmarks.some((b) => b.page === rightIndex) ? " bookmarked" : ""}`}
+                      style={useAspectSlots ? { flex: "none", width: rightSlotW } : undefined}
+                      onPointerDown={(e) => onPointerDown(e, rtl ? -1 : 1, "right")}
+                      onPointerMove={onPointerMove}
+                      onPointerUp={onPointerUp}
+                      onPointerCancel={onPointerCancel}
+                    >
+                      {renderFace(right, false, rightIndex)}
+                    </div>
+                  ))}
+                </>
+              )}
               {/* Lá lật cuộn trụ thật (v0.3.11, thay mô hình gấp thẳng
                   v0.3.7–v0.3.10): chỉ mount khi đang lật; tọa độ
                   spread (layout px), cha .spread scale lên theo.
@@ -2526,6 +3073,9 @@ export default function Reader({
             isComic={isComic}
             showDirectionChoice={showDirectionChoice}
             isTextBook={isTextBook}
+            showToc={format === "epub" && (thumbApi.chapterTitles?.length ?? 0) > 0}
+            textMode={textMode}
+            onSetTextMode={applyTextMode}
             immersive={immersive}
             onToggleImmersive={toggleImmersive}
             twoPage={twoPage}
@@ -2563,7 +3113,7 @@ export default function Reader({
             onZoomReset={() => setZoom(1)}
             bookmarked={bookmarkedHere}
             onToggleBookmark={() => void toggleBookmark()}
-            fontLabel={`${fontSans ? "Be Vietnam Pro" : "Noto Serif"} · ${pageTheme === "light" ? "Sáng" : pageTheme === "paper" ? "Giấy" : "Đêm"}`}
+            fontLabel={`${fontById(fontId).label} · ${pageTheme === "light" ? "Sáng" : pageTheme === "paper" ? "Giấy" : "Đêm"}`}
             ttsPlaying={ttsState !== "idle"}
             ttsSupported={getTts().supported}
             onToggleTts={toggleTts}
@@ -2602,10 +3152,20 @@ export default function Reader({
             onFontSize={setFontSize}
             lineHeight={lineHeight}
             onLineHeight={setLineHeight}
-            fontSans={fontSans}
-            onFontSans={setFontSans}
+            fontId={fontId}
+            onFontId={setFontId}
             pageTheme={pageTheme}
             onPageTheme={setPageTheme}
+          />
+        )}
+        {sheet === "toc" && (
+          <TocSheet
+            title="Mục lục"
+            onClose={() => setSheet(null)}
+            onOpenSheet={(s) => setSheet(s)}
+            titles={thumbApi.chapterTitles ?? []}
+            currentChapter={cur}
+            onJump={jumpTo}
           />
         )}
         {sheet === "search" && (
@@ -2656,7 +3216,11 @@ export default function Reader({
             onClose={() => setSheet(null)}
             onOpenSheet={(s) => setSheet(s)}
             highlights={highlights}
-            onJump={(h) => jumpTo(h.page)}
+            onJump={(h) => {
+              void jumpTo(h.page).then(() => {
+                if (pagedRef.current) setPendingHighlightId(h.id);
+              });
+            }}
             onDelete={(id) => {
               void api.highlightDelete(id).then(() => refreshHighlights());
             }}
@@ -2666,7 +3230,16 @@ export default function Reader({
 
       {/* Thanh dưới: nút lùi / thanh trượt vị trí / nút tới / số trang. */}
       <footer className="botbar">
-        <button className="botnav" onClick={() => startFlip(-1)} disabled={cur <= 0} title="Trang trước (←)">
+        <button
+          className="botnav"
+          onClick={() => flipDir(-1)}
+          disabled={
+            pagedActive
+              ? !canPageStep({ chapter: cur, sub: subPage }, -1, subCount, total)
+              : cur <= 0
+          }
+          title="Trang trước (←)"
+        >
           ←
         </button>
         <input
@@ -2681,11 +3254,22 @@ export default function Reader({
           onKeyUp={() => commitSlider()}
           onBlur={() => commitSlider()}
         />
-        <button className="botnav" onClick={() => startFlip(1)} disabled={nextSpread === null} title="Trang sau (→)">
+        <button
+          className="botnav"
+          onClick={() => flipDir(1)}
+          disabled={
+            pagedActive
+              ? !canPageStep({ chapter: cur, sub: subPage }, 1, subCount, total)
+              : nextSpread === null
+          }
+          title="Trang sau (→)"
+        >
           →
         </button>
         <span className="botlabel">
-          {(sliderVal ?? cur) + 1} / {total}
+          {pagedActive
+            ? `${cur + 1} / ${total} · ${subPage + 1}/${subCount}`
+            : `${(sliderVal ?? cur) + 1} / ${total}`}
         </span>
       </footer>
 

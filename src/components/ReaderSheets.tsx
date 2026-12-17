@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { READER_FONTS } from "../lib/fonts";
 import type {
   Bookmark,
   Chapter,
@@ -9,6 +10,7 @@ import type {
 
 export type SheetKind =
   | "menu"
+  | "toc"
   | "typo"
   | "search"
   | "grid"
@@ -74,6 +76,11 @@ export interface MenuProps extends CommonProps {
   isComic: boolean;
   showDirectionChoice: boolean;
   isTextBook: boolean;
+  /** Hiện mục "Mục lục" (chỉ EPUB có tên chương thật; MOBI là "Trang N"). */
+  showToc: boolean;
+  /** Chế độ đọc sách chữ (v0.3.23): lật trang thật / cuộn như cũ. */
+  textMode: "paged" | "scroll";
+  onSetTextMode: (m: "paged" | "scroll") => void;
   immersive: boolean;
   onToggleImmersive: () => void;
   twoPage: boolean;
@@ -176,6 +183,25 @@ export function MenuSheet(p: MenuProps) {
           </button>
         </div>
       </div>
+      {p.isTextBook && (
+        <div className="seg-row">
+          <span className="seg-label">Chế độ đọc</span>
+          <div className="seg">
+            <button
+              className={p.textMode === "paged" ? "on" : ""}
+              onClick={() => p.onSetTextMode("paged")}
+            >
+              Lật trang
+            </button>
+            <button
+              className={p.textMode === "scroll" ? "on" : ""}
+              onClick={() => p.onSetTextMode("scroll")}
+            >
+              Cuộn
+            </button>
+          </div>
+        </div>
+      )}
       {p.isComic && (
         <>
           <div className="mitem" style={{ cursor: "default" }}>
@@ -242,6 +268,12 @@ export function MenuSheet(p: MenuProps) {
       )}
 
       <p className="mgroup">Trang này</p>
+      {p.showToc && (
+        <button className="mitem" onClick={() => p.onOpenSheet("toc")}>
+          <span className="mi-ic">☰</span>
+          <span className="mi-label">Mục lục</span>
+        </button>
+      )}
       <button className="mitem" onClick={p.onToggleBookmark}>
         <span className="mi-ic">🔖</span>
         <span className="mi-label">Đánh dấu trang</span>
@@ -337,8 +369,8 @@ export interface TypoProps extends CommonProps {
   onFontSize: (v: number) => void;
   lineHeight: number;
   onLineHeight: (v: number) => void;
-  fontSans: boolean;
-  onFontSans: (v: boolean) => void;
+  fontId: string;
+  onFontId: (id: string) => void;
   pageTheme: "light" | "paper" | "night";
   onPageTheme: (t: "light" | "paper" | "night") => void;
 }
@@ -370,16 +402,23 @@ export function TypoSheet(p: TypoProps) {
         />
         <span className="val">{p.lineHeight.toFixed(2)}</span>
       </div>
-      <div className="seg-row">
-        <span className="seg-label">Kiểu chữ</span>
-        <div className="seg">
-          <button className={!p.fontSans ? "on" : ""} onClick={() => p.onFontSans(false)}>
-            Serif
+      <p className="mgroup">Kiểu chữ</p>
+      <div className="font-list" role="listbox" aria-label="Kiểu chữ">
+        {READER_FONTS.map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            role="option"
+            aria-selected={p.fontId === f.id}
+            className={`font-row${p.fontId === f.id ? " on" : ""}`}
+            onClick={() => p.onFontId(f.id)}
+          >
+            <span className="font-name" style={{ fontFamily: f.family }}>
+              {f.label} — Đọc sách chữ Việt
+            </span>
+            {p.fontId === f.id && <span className="font-check">✓</span>}
           </button>
-          <button className={p.fontSans ? "on" : ""} onClick={() => p.onFontSans(true)}>
-            Sans
-          </button>
-        </div>
+        ))}
       </div>
       <p className="mgroup">Nền trang</p>
       <div className="swatches">
@@ -675,6 +714,72 @@ export function HighlightsSheet(p: HighlightsProps) {
                 ✕
               </button>
             </div>
+          ))}
+        </div>
+      )}
+    </SheetShell>
+  );
+}
+
+/* ================= Mục lục (v0.3.23, chỉ EPUB có tên chương thật) ================= */
+
+/** Lọc mục lục theo từ khóa, không phân biệt dấu/hoa-thường.
+ *  Trả về chỉ số chương khớp (giữ thứ tự gốc). */
+export function filterTocTitles(titles: string[], query: string): number[] {
+  const norm = (t: string) =>
+    t
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d");
+  const q = norm(query.trim());
+  if (!q) return titles.map((_, i) => i);
+  const out: number[] = [];
+  titles.forEach((t, i) => {
+    if (norm(t).includes(q) || String(i + 1) === q) out.push(i);
+  });
+  return out;
+}
+
+export interface TocProps extends CommonProps {
+  titles: string[];
+  currentChapter: number;
+  onJump: (chapter: number) => void;
+}
+
+export function TocSheet(p: TocProps) {
+  const [query, setQuery] = useState("");
+  const currentRef = useRef<HTMLButtonElement>(null);
+  // Mở mục lục là cuộn tới chương đang đọc (sách 731 chương khỏi kéo tay).
+  useEffect(() => {
+    currentRef.current?.scrollIntoView({ block: "center" });
+  }, []);
+  const hits = filterTocTitles(p.titles, query);
+  return (
+    <SheetShell title="Mục lục" onClose={p.onClose} onOpenSheet={p.onOpenSheet}>
+      <div className="toc-filter">
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Lọc nhanh theo tên chương…"
+          aria-label="Lọc mục lục"
+        />
+      </div>
+      {hits.length === 0 ? (
+        <p className="sheet-note">Không có chương nào khớp “{query}”.</p>
+      ) : (
+        <div>
+          {hits.map((i) => (
+            <button
+              key={i}
+              ref={i === p.currentChapter ? currentRef : undefined}
+              className={`toc-row${i === p.currentChapter ? " on" : ""}`}
+              onClick={() => p.onJump(i)}
+            >
+              <span className="toc-no">{i + 1}</span>
+              <span className="toc-title">{p.titles[i]}</span>
+              {i === p.currentChapter && <span className="toc-now">Đang đọc</span>}
+            </button>
           ))}
         </div>
       )}
