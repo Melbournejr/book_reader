@@ -991,6 +991,12 @@ button.dir-prompt-close:hover:not(:disabled) {
 }
 .epub-page h1, .epub-page h2, .epub-page h3 { font-size: 1.25em; margin: 0.4em 0; }
 .epub-page p { margin: 0 0 0.7em; }
+/* v0.3.24: EPUB (vd bản Giác Thiện Đạo) gắn font cứng inline trong từng
+   đoạn, đè font người đọc chọn trong app — chọn font nào chữ cũng y
+   nguyên (Thiện test 17/12, dấu ✓ nhảy nhưng font truyện không đổi).
+   Ép mọi phần tử chữ theo font đã chọn, kể cả measurer để chia trang
+   khớp font thật. */
+.epub-page *, .epub-measurer * { font-family: inherit !important; }
 .epub-page img { max-width: 100%; height: auto; }
 .chap-label {
   font-size: 12px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
