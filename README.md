@@ -196,6 +196,13 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.24 — font chọn thắng font cứng của EPUB (17/12/2026)
+Thiện test v0.3.23: chọn font dấu ✓ nhảy nhưng chữ truyện không đổi —
+EPUB gắn font cứng inline từng đoạn đè font đã chọn. Ép mọi phần tử
+chữ trong trang + measurer theo font đã chọn (`font-family: inherit
+!important`). Chụp kiểm chứng chương gắn Times New Roman cứng hiện
+đúng Literata/Be Vietnam Pro khác rõ. Test 35/35 nhóm.
+
 ### v0.3.23 — sách chữ: mục lục + font + lật trang thật (17/12/2026)
 Thiện duyệt làm cả 2 đợt cho sách chữ (EPUB/MOBI chữ; truyện ảnh/PDF
 không đụng): EPUB chưa có mục lục, sách chữ chỉ có chế độ cuộn (2 trang
