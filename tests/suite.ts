@@ -33,7 +33,18 @@ import {
 import { CurlLeaf, CURL_LEAF_MAX_STRIPS } from "../src/components/CurlLeaf";
 import { BookCover } from "../src/components/Library";
 import Reader from "../src/components/Reader";
-import { MenuSheet } from "../src/components/ReaderSheets";
+import { filterTocTitles, MenuSheet } from "../src/components/ReaderSheets";
+import { READER_FONTS, resolveFontId } from "../src/lib/fonts";
+import {
+  alignSub,
+  canPageStep,
+  fracOfSub,
+  lastSpreadStart,
+  pagedStepTarget,
+  subCountFromScrollWidth,
+  subFromFrac,
+  textContentW,
+} from "../src/lib/paginate";
 import {
   CoverCache,
   CoverQueue,
@@ -653,7 +664,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.22");
+    assert.equal(APP_VERSION, "0.3.23");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -985,7 +996,7 @@ async function runAllTests() {
         onOpenStats: noop,
       }),
     );
-    assert.ok(novelHtml.includes('class="epub-page"'), "Text MOBI must keep .epub-page rendering");
+    assert.ok(novelHtml.includes('class="epub-page paged"'), "Text MOBI defaults to paged .epub-page rendering (v0.3.23)");
     assert.ok(novelHtml.includes('class="page-num"'), "Text MOBI must keep .page-num");
     assert.ok(!novelHtml.includes('class="page-img"'), "Text MOBI must not render .page-img");
   });
@@ -1048,14 +1059,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.22 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.23 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.22");
-    assert.equal(tauriCfg.version, "0.3.22");
-    assert.equal(APP_VERSION, "0.3.22");
+    assert.equal(pkg.version, "0.3.23");
+    assert.equal(tauriCfg.version, "0.3.23");
+    assert.equal(APP_VERSION, "0.3.23");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1850,6 +1861,81 @@ async function runAllTests() {
     );
     const screen = css.match(/\.screen \{([^}]*)\}/)?.[1] ?? "";
     assert.ok(screen.includes("overflow-y: auto"), ".screen scrolls");
+  });
+
+  // v0.3.23 — chia trang con sach chu: dem cot, buoc lat qua chuong, frac.
+  check("v0.3.23 paginate helpers: counts, boundary steps, frac roundtrip", () => {
+    const cw = textContentW(600);
+    assert.equal(cw, 532);
+    assert.equal(subCountFromScrollWidth(0, cw), 1);
+    assert.equal(subCountFromScrollWidth(cw, cw), 1);
+    assert.equal(subCountFromScrollWidth(3 * cw + 2 * 68, cw), 3);
+    assert.equal(subCountFromScrollWidth(7 * cw + 6 * 68, cw), 7);
+    assert.equal(lastSpreadStart(7, 2), 6);
+    assert.equal(lastSpreadStart(8, 2), 6);
+    assert.equal(lastSpreadStart(1, 2), 0);
+    assert.equal(alignSub(5, 9, 2), 4);
+    assert.equal(alignSub(99, 9, 2), 8);
+    // Lat trong chuong 2 trang.
+    assert.deepEqual(
+      pagedStepTarget({ chapter: 3, sub: 0 }, 1, 7, null, true, 10),
+      { chapter: 3, sub: 2 },
+    );
+    // Het chuong (spread cuoi 1 trang con) -> dau chuong sau.
+    assert.deepEqual(
+      pagedStepTarget({ chapter: 3, sub: 6 }, 1, 7, null, true, 10),
+      { chapter: 4, sub: 0 },
+    );
+    // Het sach -> null.
+    assert.equal(
+      pagedStepTarget({ chapter: 9, sub: 6 }, 1, 7, null, true, 10),
+      null,
+    );
+    // Lui qua chuong -> spread cuoi chuong truoc.
+    assert.deepEqual(
+      pagedStepTarget({ chapter: 3, sub: 0 }, -1, 7, 5, true, 10),
+      { chapter: 2, sub: 4 },
+    );
+    assert.equal(
+      pagedStepTarget({ chapter: 0, sub: 0 }, -1, 7, null, true, 10),
+      null,
+    );
+    // 1 trang: buoc 1.
+    assert.deepEqual(
+      pagedStepTarget({ chapter: 3, sub: 6 }, 1, 7, null, false, 10),
+      { chapter: 4, sub: 0 },
+    );
+    assert.equal(canPageStep({ chapter: 9, sub: 6 }, 1, 7, 10), false);
+    assert.equal(canPageStep({ chapter: 9, sub: 4 }, 1, 7, 10), true);
+    assert.equal(canPageStep({ chapter: 0, sub: 0 }, -1, 7, 10), false);
+    // frac <-> trang con giu vi tri khi chia lai trang.
+    const frac = fracOfSub(6, 9);
+    assert.equal(subFromFrac(frac, 9, 2), 6);
+    assert.equal(subFromFrac(frac, 18, 2), 12);
+    assert.equal(subFromFrac(0, 9, 2), 0);
+    assert.equal(subFromFrac(1, 9, 2), 8);
+  });
+
+  // v0.3.23 — font: migrate fontSans cu, mac dinh Literata.
+  check("v0.3.23 resolveFontId migration from fontSans", () => {
+    assert.equal(resolveFontId(null), "literata");
+    assert.equal(resolveFontId({}), "literata");
+    assert.equal(resolveFontId({ fontSans: true }), "be-vietnam-pro");
+    assert.equal(resolveFontId({ fontSans: false }), "noto-serif");
+    assert.equal(resolveFontId({ fontId: "lora", fontSans: true }), "lora");
+    assert.equal(resolveFontId({ fontId: "khong-co" }), "literata");
+    assert.equal(READER_FONTS.length, 7);
+    assert.equal(READER_FONTS[0]!.id, "literata");
+  });
+
+  // v0.3.23 — loc muc luc khong dau.
+  check("v0.3.23 TOC filter ignores diacritics", () => {
+    const titles = ["Chương 1: Bách Quỷ", "Chương 2: Đêm mưa", "Ngoại truyện"];
+    assert.deepEqual(filterTocTitles(titles, ""), [0, 1, 2]);
+    assert.deepEqual(filterTocTitles(titles, "bach quy"), [0]);
+    assert.deepEqual(filterTocTitles(titles, "ĐÊM"), [1]);
+    assert.deepEqual(filterTocTitles(titles, "3"), [2]);
+    assert.deepEqual(filterTocTitles(titles, "khong co"), []);
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
