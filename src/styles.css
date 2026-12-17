@@ -956,3 +956,11 @@ button.dir-prompt-close:hover:not(:disabled) {
 .ft-progress-bar { display: block; height: 5px; border-radius: 3px; background: #e7ddcd; overflow: hidden; }
 .ft-progress-bar > i { display: block; height: 100%; background: #e0572f; border-radius: 3px; }
 .ft-empty { color: var(--muted); padding: 18px 4px; line-height: 1.6; }
+/* v0.3.21: hàng thư mục gốc trong danh sách gốc. */
+.ft-root { cursor: default; padding: 0 6px; }
+.ft-root-main { flex: 1; display: flex; align-items: center; gap: 10px; background: none; border: none; padding: 9px 0; font-size: 14px; cursor: pointer; color: var(--ink); text-align: left; min-width: 0; }
+.ft-root-text { flex: 1; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ft-root-text .ft-name { font-weight: 600; }
+.ft-root-path { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ft-root-remove { flex: none; background: none; border: none; color: var(--muted); font-size: 14px; cursor: pointer; padding: 6px 8px; border-radius: 6px; }
+.ft-root-remove:hover { color: var(--accent-ink); background: var(--surface2); }

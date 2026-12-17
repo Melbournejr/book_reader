@@ -37,6 +37,12 @@ import {
   resolveResumePage,
 } from "./lib/shelfState";
 import {
+  addFolder,
+  mergeLocalBooks,
+  parseStoredFolders,
+  removeFolder,
+} from "./lib/localFolders";
+import {
   parseReaderSettings,
   resolveBookSettings,
   settingsKeyForMeta,
@@ -104,8 +110,12 @@ export default function App() {
   // ---- v0.3.0: màn hình chính (thư viện / thống kê / nguồn sách) ----
   const [screen, setScreen] = useState<Screen>("library");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [localFolder, setLocalFolder] = useState<string | null>(() =>
-    loadStored("mio-local-folder"),
+  // v0.3.21: nhiều thư mục gốc; gốc đơn cũ tự thành gốc đầu tiên.
+  const [localFolders, setLocalFolders] = useState<string[]>(() =>
+    parseStoredFolders(
+      loadStored("mio-local-folders"),
+      loadStored("mio-local-folder"),
+    ),
   );
   const [opdsPaths, setOpdsPaths] = useState<string[]>(() => {
     try {
@@ -292,15 +302,23 @@ export default function App() {
     void reloadHistory();
   }, [reloadHistory]);
 
-  // Nhớ thư mục đã chọn lần trước: mở app lên là kệ có sẵn sách.
-  useEffect(() => {
-    const f = loadStored("mio-local-folder");
-    if (!f) return;
-    api
-      .listBooks(f)
-      .then((books) => setLocalBooks(books))
-      .catch(() => setLocalBooks([]));
+  // Quét gộp sách từ mọi thư mục gốc; gốc nào không đọc được (mất ổ...)
+  // thì bỏ qua gốc đó, các gốc còn lại vẫn hiện.
+  const scanFolders = useCallback(async (folders: string[]) => {
+    const lists = await Promise.all(
+      folders.map((f) => api.listBooks(f).catch(() => [])),
+    );
+    setLocalBooks(mergeLocalBooks(lists));
   }, []);
+
+  // Nhớ các thư mục đã chọn lần trước: mở app lên là kệ có sẵn sách.
+  useEffect(() => {
+    const folders = parseStoredFolders(
+      loadStored("mio-local-folders"),
+      loadStored("mio-local-folder"),
+    );
+    if (folders.length > 0) void scanFolders(folders);
+  }, [scanFolders]);
 
   // v0.3.19: vá path cho các bản ghi lịch sử local đã bị mất path (lỗi cũ
   // ghi path=NULL lúc lật trang). Khớp được với file trên máy thì ghi lại
@@ -774,17 +792,36 @@ export default function App() {
     }
   };
 
+  const persistFolders = (folders: string[]) => {
+    try {
+      localStorage.setItem("mio-local-folders", JSON.stringify(folders));
+      // Giữ khóa cũ = gốc đầu tiên để hạ cấp bản cũ vẫn thấy thư mục.
+      if (folders.length > 0) {
+        localStorage.setItem("mio-local-folder", folders[0]!);
+      } else {
+        localStorage.removeItem("mio-local-folder");
+      }
+    } catch {
+      // Bỏ qua lỗi lưu.
+    }
+  };
+
+  // v0.3.21: chọn thư mục là THÊM gốc mới, không thay gốc cũ nữa.
   const pickFolder = async () => {
     const f = await api.pickFolder();
-    if (f) {
-      setLocalFolder(f);
-      try {
-        localStorage.setItem("mio-local-folder", f);
-      } catch {
-        // Bỏ qua lỗi lưu.
-      }
-      setLocalBooks(await api.listBooks(f));
-    }
+    if (!f) return;
+    const next = addFolder(localFolders, f);
+    setLocalFolders(next);
+    persistFolders(next);
+    await scanFolders(next);
+  };
+
+  // Bỏ 1 gốc khỏi danh sách: chỉ bỏ khỏi app, file + lịch sử giữ nguyên.
+  const dropFolder = async (folder: string) => {
+    const next = removeFolder(localFolders, folder);
+    setLocalFolders(next);
+    persistFolders(next);
+    await scanFolders(next);
   };
 
   const openDownloaded = async (path: string) => {
@@ -1002,9 +1039,10 @@ export default function App() {
           />
         ) : screen === "folders" ? (
           <FolderTree
-            root={localFolder}
+            roots={localFolders}
             history={history}
-            onPickFolder={() => void pickFolder()}
+            onAddFolder={() => void pickFolder()}
+            onRemoveFolder={(f) => void dropFolder(f)}
             onOpenLocal={(b) => void openLocal(b)}
           />
         ) : screen === "stats" ? (
@@ -1016,7 +1054,7 @@ export default function App() {
           />
         ) : (
           <SourcesView
-            localFolder={localFolder}
+            localFolders={localFolders}
             localCount={localBooks.length}
             onPickFolder={() => void pickFolder()}
             onOpenTelegramBook={(f, c) => void openTelegram(f, c)}
