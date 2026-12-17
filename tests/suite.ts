@@ -63,6 +63,12 @@ import {
   siblingRtl,
 } from "../src/lib/bookSettings";
 import {
+  addFolder,
+  mergeLocalBooks,
+  parseStoredFolders,
+  removeFolder,
+} from "../src/lib/localFolders";
+import {
   extractFullPageImageUrl,
   extractPageImageUrls,
   isFullPageImageHtml,
@@ -647,7 +653,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.20");
+    assert.equal(APP_VERSION, "0.3.21");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1042,14 +1048,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.20 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.21 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.20");
-    assert.equal(tauriCfg.version, "0.3.20");
-    assert.equal(APP_VERSION, "0.3.20");
+    assert.equal(pkg.version, "0.3.21");
+    assert.equal(tauriCfg.version, "0.3.21");
+    assert.equal(APP_VERSION, "0.3.21");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1782,6 +1788,50 @@ async function runAllTests() {
         key,
       ),
       undefined,
+    );
+  });
+
+  // v0.3.21 — nhiều thư mục gốc: thêm không thay gốc cũ, gộp sách chống trùng.
+  check("v0.3.21 multiple local root folders merge without duplicates", () => {
+    // Nâng cấp từ bản cũ: gốc đơn thành gốc đầu tiên.
+    assert.deepEqual(parseStoredFolders(null, "E:\\Truyen tranh"), [
+      "E:\\Truyen tranh",
+    ]);
+    assert.deepEqual(
+      parseStoredFolders(
+        JSON.stringify(["E:\\Truyen tranh", "D:\\Sach"]),
+        "E:\\Truyen tranh",
+      ),
+      ["E:\\Truyen tranh", "D:\\Sach"],
+    );
+    assert.deepEqual(parseStoredFolders("hỏng json", null), []);
+    // Thêm gốc: giữ gốc cũ; thêm lại cùng gốc lệch dấu gạch/hoa-thường
+    // thì không nhân đôi.
+    const roots = addFolder(["E:\\Truyen tranh"], "D:\\Sach");
+    assert.deepEqual(roots, ["E:\\Truyen tranh", "D:\\Sach"]);
+    assert.deepEqual(addFolder(roots, "e:/truyen tranh"), roots);
+    // Bỏ gốc: chỉ bỏ đúng gốc đó.
+    assert.deepEqual(removeFolder(roots, "e:/TRUYEN TRANH"), ["D:\\Sach"]);
+    // Gộp sách 2 gốc lồng nhau: cùng file quét 2 lần chỉ hiện 1.
+    const book = (path: string, name: string) => ({
+      id: `local:${path.toLowerCase().replace(/\\/g, "/")}`,
+      path,
+      name,
+      format: "mobi",
+      size: 100,
+      modified: 0,
+    });
+    const merged = mergeLocalBooks([
+      [book("E:\\Truyen\\BR_vol01.mobi", "BR_vol01.mobi")],
+      [
+        book("e:/truyen/BR_vol01.mobi", "BR_vol01.mobi"),
+        book("D:\\Sach\\A.mobi", "A.mobi"),
+      ],
+    ]);
+    assert.equal(merged.length, 2);
+    assert.deepEqual(
+      merged.map((b) => b.name),
+      ["A.mobi", "BR_vol01.mobi"],
     );
   });
 
