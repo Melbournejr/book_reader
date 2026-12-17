@@ -196,6 +196,30 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.23 — sách chữ: mục lục + font + lật trang thật (17/12/2026)
+Thiện duyệt làm cả 2 đợt cho sách chữ (EPUB/MOBI chữ; truyện ảnh/PDF
+không đụng): EPUB chưa có mục lục, sách chữ chỉ có chế độ cuộn (2 trang
+là 2 chương cạnh nhau), font chỉ có 2 và tải từ mạng.
+- Mục lục: menu ⋯ > Mục lục (chỉ EPUB có tên chương thật), lọc nhanh
+  không dấu, đánh dấu chương đang đọc, bấm nhảy chương. Backend đọc
+  thêm mục lục EPUB3 `nav.xhtml` khi không có toc.ncx, trước spine.
+- Font đóng gói offline (subset vietnamese + latin, ~771 KB): Literata
+  (mặc định — Bookerly của Amazon không đóng gói được), Lora,
+  Merriweather, Source Serif, EB Garamond, Noto Serif, Be Vietnam Pro.
+  Bỏ link Google Fonts. Chọn trong Chữ & nền trang, nhớ theo cuốn,
+  cài đặt fontSans cũ tự migrate.
+- Lật trang thật: chương chia thành trang con bằng CSS columns đo thật
+  theo khung đọc; 2 trang = 2 trang con liên tiếp cùng chương, lật cong
+  CurlLeaf như truyện ảnh; phím/mép/nút/chạm nhẹ đi chung một đường;
+  tiến độ neo chương + vị trí trong chương, mở lại/đổi font/cỡ/cửa sổ
+  giữ đúng chỗ; nhảy từ mục lục/tìm kiếm/gạch chân tới đúng trang con.
+  Chế độ Cuộn giữ nguyên như cũ, chọn trong menu, nhớ theo cuốn.
+- Đã kiểm ở đây: typecheck/build sạch, test 34/34 nhóm, chụp kiểm chứng
+  chia trang bằng Chromium (chương dài + ảnh, 2 mặt + trang con sau).
+  Chưa kiểm được: WebView2 + file EPUB thật trên VM, Rust không biên
+  dịch tại chỗ (không có cargo) — cửa cuối là GitHub Actions + Thiện
+  test trên máy thật với Người Sống Cấm Kỵ.
+
 ### v0.3.22 — màn Thư mục cuộn được (17/12/2026)
 Thiện báo màn Thư mục không kéo/lăn chuột được, không có thanh cuộn:
 khung `.ft-wrap` thiếu vùng cuộn (các màn khác dùng `.screen` có
