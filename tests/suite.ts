@@ -35,6 +35,7 @@ import { BookCover } from "../src/components/Library";
 import Reader from "../src/components/Reader";
 import { filterTocTitles, MenuSheet } from "../src/components/ReaderSheets";
 import { READER_FONTS, resolveFontId } from "../src/lib/fonts";
+import { LruCache } from "../src/lib/lru";
 import {
   alignSub,
   canPageStep,
@@ -664,7 +665,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.24");
+    assert.equal(APP_VERSION, "0.3.25");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1059,14 +1060,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.24 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.25 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.24");
-    assert.equal(tauriCfg.version, "0.3.24");
-    assert.equal(APP_VERSION, "0.3.24");
+    assert.equal(pkg.version, "0.3.25");
+    assert.equal(tauriCfg.version, "0.3.25");
+    assert.equal(APP_VERSION, "0.3.25");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1948,6 +1949,26 @@ async function runAllTests() {
       css.includes(".epub-page *, .epub-measurer * { font-family: inherit !important; }"),
       "epub descendants must inherit chosen font",
     );
+  });
+
+  // v0.3.25 — khóa lỗi book_id + cache chương có giới hạn + mặt trang bền.
+  check("v0.3.25 invoke arg keys are camelCase, caches bounded", () => {
+    const api = fs.readFileSync(path.join(process.cwd(), "src", "lib", "api.ts"), "utf8");
+    assert.ok(!api.includes("book_id: bookId"), "Tauri v2 arg key must be bookId");
+    assert.ok(api.includes('invoke<Bookmark[]>("bookmarks_list", { bookId })'));
+    assert.ok(api.includes('invoke<Highlight[]>("highlights_list", { bookId })'));
+    const reader = fs.readFileSync(
+      path.join(process.cwd(), "src", "components", "Reader.tsx"), "utf8");
+    assert.ok(reader.includes("key={`paged-left-${cur}`}"), "slot DOM persists across sub flips");
+    assert.ok(!reader.includes("paged-left-${cur}-${subPage}"), "no remount per sub-page");
+    const lru = new LruCache<number, string>(3);
+    for (let i = 0; i < 10; i++) lru.set(i, `c${i}`);
+    assert.equal(lru.size, 3);
+    assert.equal(lru.get(9), "c9");
+    assert.equal(lru.get(0), undefined);
+    lru.set(10, "c10");
+    assert.equal(lru.get(7), undefined);
+    assert.equal(lru.get(9), "c9");
   });
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
