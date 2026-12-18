@@ -42,7 +42,7 @@ export const api = {
     created_at: number;
   }) => invoke("history_bookmark", { b }),
   bookmarksList: (bookId: string) =>
-    invoke<Bookmark[]>("bookmarks_list", { book_id: bookId }),
+    invoke<Bookmark[]>("bookmarks_list", { bookId }),
   /** Số cuốn có ít nhất 1 bookmark (badge "Đã đánh dấu" ở sidebar, v0.3.0). */
   bookmarksBookCount: () => invoke<number>("bookmarks_book_count"),
   bookmarkDelete: (id: number) => invoke("bookmark_delete", { id }),
@@ -58,12 +58,12 @@ export const api = {
     created_at: number;
   }) => invoke<number>("highlight_add", { h }),
   highlightsList: (bookId: string) =>
-    invoke<Highlight[]>("highlights_list", { book_id: bookId }),
+    invoke<Highlight[]>("highlights_list", { bookId }),
   highlightDelete: (id: number) => invoke("highlight_delete", { id }),
   historySettingsGet: (bookId: string) =>
-    invoke<string | null>("history_settings_get", { book_id: bookId }),
+    invoke<string | null>("history_settings_get", { bookId }),
   historySettingsSave: (bookId: string, settings: string) =>
-    invoke("history_settings_save", { book_id: bookId, settings }),
+    invoke("history_settings_save", { bookId, settings }),
   // v0.3.20: cài đặt riêng từng cuốn khóa theo đường dẫn chuẩn hóa.
   bookSettingsSave: (key: string, settings: string) =>
     invoke("book_settings_save", { key, settings }),
