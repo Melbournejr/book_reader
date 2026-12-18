@@ -72,6 +72,22 @@ import {
   type PagedPos,
 } from "../lib/paginate";
 import {
+  bookmarkFrac,
+  bookmarkOnSub,
+  bookmarkSub,
+  bookmarkVisiblePaged,
+  bookmarkVisiblePage,
+  bookmarkVisibleScroll,
+  dedupeBookmarks,
+  shortcutBlocked,
+} from "../lib/bookmarks";
+import {
+  segmentIndexForTextOffset,
+  splitChapterSegments,
+  windowForSub,
+  type SegmentPlan,
+} from "../lib/segments";
+import {
   extractFullPageImageUrl,
   extractPageImageUrls,
   isFullPageImageHtml,
@@ -349,6 +365,10 @@ export default function Reader({
   const subRef = useRef(0);
   const subCountRef = useRef(1);
   const countsCacheRef = useRef(new Map<string, number>());
+  // v0.3.26: kế hoạch đoạn theo chương+typography (windowed rendering).
+  const planCacheRef = useRef(new Map<string, SegmentPlan>());
+  // Vị trí cuộn hiện tại trong chương (chế độ cuộn, cho đánh dấu).
+  const [scrollFrac, setScrollFrac] = useState(0);
   const [measureTick, setMeasureTick] = useState(0);
   const pendingLandingRef = useRef<{ chapter: number; sub: number | "last" } | null>(null);
   const pagedAnimTargetRef = useRef<PagedPos | null>(null);
@@ -615,13 +635,21 @@ export default function Reader({
   const contentW = textContentW(textSlotW);
   const contentH = textContentH(baseH);
   const measureKey = `${fontId}|${fontSize}|${lineHeight}|${contentW}|${contentH}`;
-  const measureChapter = useCallback(
-    (chapter: number): number | null => {
+  // v0.3.26: đo chương theo đoạn. Mỗi đoạn ~4 trang con, đo với spacer
+  // cao đúng phần cột đoạn trước đã chiếm -> dòng chảy cột liên tục như
+  // dựng cả chương, nhưng mặt trang/lá lật chỉ dựng đoạn đang đọc.
+  const getSegmentPlan = useCallback(
+    (chapter: number): SegmentPlan | null => {
       const page = cacheRef.current.get(chapter);
-      if (!page || page.isImage) return null;
-      const key = `${chapter}|${measureKey}`;
-      const hit = countsCacheRef.current.get(key);
-      if (hit !== undefined) return hit;
+      if (!page || page.isImage || typeof document === "undefined") return null;
+      const key = `${chapter}|${measureKey}|${page.content.length}`;
+      const hit = planCacheRef.current.get(key);
+      if (hit) return hit;
+      const charsPerSub = Math.max(
+        400,
+        (contentW / (fontSize * 0.52)) * (contentH / (fontSize * lineHeight)),
+      );
+      const rawSegments = splitChapterSegments(page.content, charsPerSub * 4);
       const host = spreadRef.current ?? document.body;
       const el = document.createElement("div");
       el.className = "epub-measurer";
@@ -636,15 +664,68 @@ export default function Reader({
       cols.style.columnWidth = `${contentW}px`;
       cols.style.columnGap = `${TEXT_COL_GAP}px`;
       cols.style.columnFill = "auto";
-      cols.innerHTML = page.content;
       el.appendChild(cols);
       host.appendChild(el);
-      const count = subCountFromScrollWidth(cols.scrollWidth, contentW);
+      const segments: SegmentPlan["segments"] = [];
+      let startSub = 0;
+      let spacerH = 0;
+      for (const seg of rawSegments) {
+        cols.innerHTML =
+          (spacerH > 0
+            ? `<div style="height:${spacerH}px" aria-hidden="true"></div>`
+            : "") + seg.html;
+        const touched = subCountFromScrollWidth(cols.scrollWidth, contentW);
+        // Phần cột cuối đoạn này chiếm: đáy nút chữ cuối trong cột của nó.
+        let endFill = 0;
+        const walker = document.createTreeWalker(cols, NodeFilter.SHOW_TEXT);
+        let lastText: Text | null = null;
+        let n: Node | null;
+        while ((n = walker.nextNode()) !== null) {
+          if ((n as Text).data.trim().length > 0) lastText = n as Text;
+        }
+        if (lastText) {
+          const range = document.createRange();
+          range.selectNodeContents(lastText);
+          const rects = range.getClientRects();
+          const last = rects[rects.length - 1];
+          if (last) {
+            const colsRect = cols.getBoundingClientRect();
+            endFill = Math.min(contentH, Math.max(0, last.bottom - colsRect.top));
+          }
+        }
+        segments.push({ ...seg, spacerH, startSub, cols: touched });
+        if (endFill >= contentH - 2 || endFill === 0) {
+          startSub = startSub + touched;
+          spacerH = 0;
+        } else {
+          // Cột cuối dùng chung với đoạn sau.
+          startSub = startSub + touched - 1;
+          spacerH = endFill;
+        }
+      }
       el.remove();
-      countsCacheRef.current.set(key, count);
-      return count;
+      const lastSeg = segments[segments.length - 1];
+      const totalSubs = lastSeg
+        ? lastSeg.startSub + Math.max(1, lastSeg.cols)
+        : 1;
+      const plan: SegmentPlan = { segments, totalSubs: Math.max(1, totalSubs) };
+      if (planCacheRef.current.size > 24) planCacheRef.current.clear();
+      planCacheRef.current.set(key, plan);
+      countsCacheRef.current.set(`${chapter}|${measureKey}`, plan.totalSubs);
+      return plan;
     },
     [measureKey, contentW, contentH, fontId, fontSize, lineHeight],
+  );
+  const getSegmentPlanRef = useRef(getSegmentPlan);
+  getSegmentPlanRef.current = getSegmentPlan;
+
+  const measureChapter = useCallback(
+    (chapter: number): number | null => {
+      const hit = countsCacheRef.current.get(`${chapter}|${measureKey}`);
+      if (hit !== undefined) return hit;
+      return getSegmentPlan(chapter)?.totalSubs ?? null;
+    },
+    [measureKey, getSegmentPlan],
   );
 
   // Font dong goi nap xong thi do lai (do luc font chua nap se sai so cot).
@@ -659,6 +740,7 @@ export default function Reader({
       .then(() => {
         if (!alive) return;
         countsCacheRef.current.clear();
+        planCacheRef.current.clear();
         setMeasureTick((t) => t + 1);
       })
       .catch(() => {});
@@ -766,7 +848,7 @@ export default function Reader({
   // ---- Nạp bookmarks + highlights của cuốn này ----
   const refreshBookmarks = useCallback(async () => {
     try {
-      setBookmarks(await api.bookmarksList(bookId));
+      setBookmarks(dedupeBookmarks(await api.bookmarksList(bookId)));
     } catch {
       // v0.3.25: không nuốt lỗi thành danh sách rỗng nữa (lỗi book_id
       // từng làm đánh dấu "mất" âm thầm) — báo rõ, đọc vẫn tiếp tục.
@@ -784,6 +866,20 @@ export default function Reader({
     void refreshBookmarks();
     void refreshHighlights();
   }, [refreshBookmarks, refreshHighlights]);
+
+  // v0.3.26: theo dõi vị trí cuộn trong chương (đánh dấu chế độ cuộn).
+  useEffect(() => {
+    const el = spreadRef.current;
+    if (!el) return;
+    const onScroll = (e: Event) => {
+      const t = e.target as HTMLElement;
+      if (!t.classList?.contains("epub-page")) return;
+      const max = t.scrollHeight - t.clientHeight;
+      setScrollFrac(max > 0 ? Math.min(1, Math.max(0, t.scrollTop / max)) : 0);
+    };
+    el.addEventListener("scroll", onScroll, true);
+    return () => el.removeEventListener("scroll", onScroll, true);
+  }, [cur, pagedActive]);
 
   // ---- Lưu cài đặt riêng cuốn này (zoom/fit/crop/2-trang/manga/chữ/nền) ----
   const persistSettingsNow = useCallback(
@@ -1041,9 +1137,24 @@ export default function Reader({
       if (!pendingMark || pendingMark.page !== pageIdx) {
         clearSearchHit(el as HTMLElement);
       }
+      // v0.3.26: mặt trang chỉ chứa 1 đoạn chương — offset gạch chân
+      // tuyệt đối phải trừ điểm bắt đầu text của đoạn đang dựng.
+      const segStart = Number((el as HTMLElement).dataset.segTextStart ?? 0);
+      const segLen = Number((el as HTMLElement).dataset.segTextLen ?? NaN);
       applyHighlights(
         el as HTMLElement,
-        highlights.filter((h) => h.page === pageIdx),
+        highlights
+          .filter(
+            (h) =>
+              h.page === pageIdx &&
+              h.end_off > segStart &&
+              (Number.isNaN(segLen) || h.start_off < segStart + segLen),
+          )
+          .map((h) => ({
+            ...h,
+            start_off: Math.max(0, h.start_off - segStart),
+            end_off: Math.max(0, h.end_off - segStart),
+          })),
       );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1173,7 +1284,15 @@ export default function Reader({
       const markRect = mark.getBoundingClientRect();
       const absX = (markRect.left - colsRect.left) / (scale || 1);
       const count = measureChapter(curRef.current) ?? subCountRef.current;
-      const sub = alignSub(Math.round(absX / colStride(contentW)), count, pageStep(twoPage));
+      // v0.3.26: cột trong cửa sổ đoạn -> cộng trang con đầu cửa sổ.
+      const winStart = Number(
+        (mark.closest(".epub-page") as HTMLElement | null)?.dataset.winStartSub ?? 0,
+      );
+      const sub = alignSub(
+        winStart + Math.round(absX / colStride(contentW)),
+        count,
+        pageStep(twoPage),
+      );
       subRef.current = sub;
       subCountRef.current = count;
       fracRef.current = fracOfSub(sub, count);
@@ -1186,6 +1305,27 @@ export default function Reader({
   const locateMarkSubRef = useRef(locateMarkSub);
   locateMarkSubRef.current = locateMarkSub;
 
+  // v0.3.26: dấu tìm/gạch chân có thể nằm ở đoạn chưa dựng — nhảy tới
+  // đoạn chứa nó trước, effect mark chạy lại sau khi mặt trang đổi đoạn.
+  const jumpToSegmentForOffset = useCallback(
+    (chapter: number, offset: number): boolean => {
+      const plan = getSegmentPlanRef.current(chapter);
+      if (!plan || plan.segments.length <= 1) return false;
+      const idx = segmentIndexForTextOffset(plan, offset);
+      const seg = plan.segments[idx];
+      const step = pageStep(twoPage);
+      const sub = alignSub(seg.startSub, plan.totalSubs, step);
+      if (sub === subRef.current) return false;
+      subRef.current = sub;
+      subCountRef.current = plan.totalSubs;
+      fracRef.current = fracOfSub(sub, plan.totalSubs);
+      setSubPage(sub);
+      setSubCount(plan.totalSubs);
+      return true;
+    },
+    [twoPage],
+  );
+
   // Nhay toi gach chan o che do lat trang: cho mark hien ra roi dinh vi cot.
   const [pendingHighlightId, setPendingHighlightId] = useState<number | null>(null);
   useEffect(() => {
@@ -1194,11 +1334,19 @@ export default function Reader({
       const mark = spreadRef.current?.querySelector(
         `mark.hl[data-id="${pendingHighlightId}"]`,
       ) as HTMLElement | null;
-      if (mark) locateMarkSubRef.current(mark);
-      setPendingHighlightId(null);
+      if (mark) {
+        locateMarkSubRef.current(mark);
+        setPendingHighlightId(null);
+        return;
+      }
+      const h = highlights.find((x) => x.id === pendingHighlightId);
+      if (!h || !jumpToSegmentForOffset(cur, h.start_off)) {
+        setPendingHighlightId(null);
+      }
+      // Đã nhảy đoạn: effect chạy lại nhờ subPage đổi, mark sẽ hiện.
     });
     return () => cancelAnimationFrame(t);
-  }, [pendingHighlightId, cur, pagedActive, highlights]);
+  }, [pendingHighlightId, cur, pagedActive, highlights, subPage, jumpToSegmentForOffset]);
 
   useEffect(() => {
     if (!pendingMark) return;
@@ -1210,14 +1358,27 @@ export default function Reader({
         const mark = markSearchHit(el, pendingMark.query);
         if (mark && pagedRef.current) {
           locateMarkSubRef.current(mark);
-        } else {
-          mark?.scrollIntoView({ block: "center" });
+          setPendingMark(null);
+          return;
+        }
+        if (mark) {
+          mark.scrollIntoView({ block: "center" });
+          setPendingMark(null);
+          return;
+        }
+        // Chưa thấy trong đoạn đang dựng: tìm offset trong text chương,
+        // nhảy đúng đoạn rồi effect chạy lại (subPage đổi).
+        if (pagedRef.current) {
+          const page = cacheRef.current.get(pendingMark.page);
+          const text = page ? stripHtml(page.content) : "";
+          const idx = text.toLowerCase().indexOf(pendingMark.query.toLowerCase());
+          if (idx >= 0 && jumpToSegmentForOffset(pendingMark.page, idx)) return;
         }
       }
       setPendingMark(null);
     });
     return () => cancelAnimationFrame(t);
-  }, [pendingMark, cur]);
+  }, [pendingMark, cur, subPage, jumpToSegmentForOffset]);
 
   // ---- P2: đọc thành tiếng (TTS) ----
   const getTts = useCallback(() => {
@@ -1906,29 +2067,95 @@ export default function Reader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [twoPage, rtl, fit, zoom]);
 
-  // ---- Bookmarks ----
+  // ---- Bookmarks (v0.3.26: đúng trang con / mốc cuộn / trang) ----
+  const currentBookmarkPos = useCallback((): {
+    page: number;
+    sub: number | null;
+    frac: number | null;
+  } => {
+    if (pagedActive) return { page: cur, sub: subPage, frac: null };
+    if (isTextBook) {
+      const el = spreadRef.current?.querySelector(
+        `.epub-page[data-page="${cur}"]`,
+      ) as HTMLElement | null;
+      const max = el ? el.scrollHeight - el.clientHeight : 0;
+      const frac = el && max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
+      return { page: cur, sub: null, frac };
+    }
+    return { page: cur, sub: null, frac: null };
+  }, [pagedActive, isTextBook, cur, subPage]);
+
+  const visibleBookmark = useCallback((): Bookmark | undefined => {
+    if (pagedActive) {
+      return bookmarks.find((b) =>
+        bookmarkVisiblePaged(b, cur, subPage, pageStep(twoPage)),
+      );
+    }
+    if (isTextBook) {
+      return bookmarks.find((b) => bookmarkVisibleScroll(b, cur, scrollFrac));
+    }
+    return bookmarks.find((b) => bookmarkVisiblePage(b, cur, twoPage));
+  }, [bookmarks, pagedActive, isTextBook, cur, subPage, twoPage, scrollFrac]);
+
   const toggleBookmark = useCallback(async () => {
-    const existing = bookmarks.find((b) => b.page === cur);
+    const existing = visibleBookmark();
     try {
       if (existing) {
         await api.bookmarkDelete(existing.id);
         showToast("Đã bỏ đánh dấu trang này.");
       } else {
+        const pos = currentBookmarkPos();
         const label = cacheRef.current.get(cur)?.label ?? `Trang ${cur + 1}`;
         await api.bookmarkAdd({
           book_id: bookId,
-          page: cur,
+          page: pos.page,
           chapter: label,
           note: null,
           created_at: Date.now(),
+          sub: pos.sub,
+          frac: pos.frac,
         });
-        showToast(`Đã đánh dấu trang ${cur + 1}.`);
+        showToast(
+          pos.sub !== null
+            ? `Đã đánh dấu chương ${cur + 1}, trang con ${pos.sub + 1}.`
+            : `Đã đánh dấu trang ${cur + 1}.`,
+        );
       }
       await refreshBookmarks();
     } catch {
-      // Lưu bookmark lỗi thì kệ, không chặn việc đọc.
+      showToast("Không lưu được đánh dấu.");
     }
-  }, [bookmarks, cur, bookId, refreshBookmarks, showToast]);
+  }, [visibleBookmark, currentBookmarkPos, cur, bookId, refreshBookmarks, showToast]);
+
+  // Bấm dòng đánh dấu: nhảy đúng trang con / mốc cuộn đã lưu.
+  const jumpToBookmark = useCallback(
+    async (b: Bookmark) => {
+      await jumpTo(b.page);
+      if (pagedRef.current) {
+        const count = measureChapter(b.page) ?? 1;
+        const step = pageStep(twoPage);
+        const target =
+          b.sub !== null && b.sub !== undefined
+            ? alignSub(b.sub, count, step)
+            : subFromFrac(bookmarkFrac(b), count, step);
+        pendingLandingRef.current = { chapter: b.page, sub: target };
+        subRef.current = target;
+        subCountRef.current = count;
+        fracRef.current = fracOfSub(target, count);
+        setSubPage(target);
+        setSubCount(count);
+      } else if (isTextBook && bookmarkFrac(b) > 0) {
+        const frac = bookmarkFrac(b);
+        requestAnimationFrame(() => {
+          const el = spreadRef.current?.querySelector(
+            `.epub-page[data-page="${b.page}"]`,
+          ) as HTMLElement | null;
+          if (el) el.scrollTop = frac * Math.max(0, el.scrollHeight - el.clientHeight);
+        });
+      }
+    },
+    [jumpTo, measureChapter, twoPage, isTextBook],
+  );
 
   // ---- Tìm trong sách ----
   const runSearch = useCallback(async () => {
@@ -2036,6 +2263,9 @@ export default function Reader({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.repeat) return;
+      // v0.3.26: sheet/menu đang mở thì phím tắt đọc không ăn (B từng
+      // tạo đánh dấu ngay trong bảng đánh dấu); Escape vẫn đóng sheet.
+      if (shortcutBlocked(sheet !== null || directionPromptOpen, e.key)) return;
       if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
         e.preventDefault();
         openSheet("search");
@@ -2438,7 +2668,13 @@ export default function Reader({
       faces?.forEach((el) => {
         const sel = selectionOffsets(el as HTMLElement);
         if (sel && sel.text.trim().length > 0) {
-          setPendingSelection({ ...sel, page: cur });
+          const segStart = Number((el as HTMLElement).dataset.segTextStart ?? 0);
+          setPendingSelection({
+            ...sel,
+            start: sel.start + segStart,
+            end: sel.end + segStart,
+            page: cur,
+          });
         }
       });
       return;
@@ -2575,7 +2811,8 @@ export default function Reader({
   };
   renderFaceRef.current = renderFace;
 
-  // v0.3.23: 1 mat trang con cua chuong sach chu (cot thu `sub`).
+  // v0.3.23/v0.3.26: 1 mặt trang con — chỉ dựng đoạn chương chứa
+  // trang con đó (windowed), không dựng cả chương 187 trang con.
   const renderPagedFace = (
     chapter: number,
     sub: number,
@@ -2593,21 +2830,46 @@ export default function Reader({
     if (p.isImage || extractFullPageImageUrl(p)) {
       return renderFace(p, false, chapter, forLeaf);
     }
+    const plan = getSegmentPlan(chapter);
+    const win = plan
+      ? windowForSub(plan, sub)
+      : { html: p.content, spacerH: 0, startSub: 0, textStart: 0 };
+    const winSeg = plan
+      ? plan.segments.findIndex((sg) => sg.startSub === win.startSub)
+      : 0;
+    const segTextLen = plan
+      ? plan.segments
+          .filter(
+            (sg) =>
+              sg.startSub >= win.startSub &&
+              sg.startSub <= sub &&
+              sub <= sg.startSub + Math.max(1, sg.cols) - 1,
+          )
+          .reduce((acc, sg) => acc + sg.textLen, 0)
+      : undefined;
     return (
-      <div key={chapter} className="page-face">
+      <div key={`${chapter}-${winSeg}`} className="page-face">
         <div
           className={`epub-page paged${forLeaf ? " leaf-copy" : ""}`}
           data-page={forLeaf ? undefined : chapter}
           data-sub={sub}
+          data-win-start-sub={win.startSub}
+          data-seg-text-start={win.textStart}
+          data-seg-text-len={segTextLen}
         >
           <div
             className="epub-cols"
             style={{
               columnWidth: contentW,
               columnGap: TEXT_COL_GAP,
-              transform: `translateX(${-sub * colStride(contentW)}px)`,
+              transform: `translateX(${-(sub - win.startSub) * colStride(contentW)}px)`,
             }}
-            dangerouslySetInnerHTML={{ __html: p.content }}
+            dangerouslySetInnerHTML={{
+              __html:
+                (win.spacerH > 0
+                  ? `<div style="height:${win.spacerH}px" aria-hidden="true"></div>`
+                  : "") + win.html,
+            }}
           />
         </div>
         <div className="page-num">
@@ -2618,10 +2880,9 @@ export default function Reader({
   };
   renderPagedFaceRef.current = renderPagedFace;
 
-  // Đánh dấu ở 1 trong 2 trang của spread đang mở thì hiện ★.
-  const bookmarkedHere = bookmarks.some(
-    (b) => b.page === cur || (!pagedActive && twoPage && b.page === cur + 1),
-  );
+  // v0.3.26: ★/nút đỏ chỉ khi đúng trang con/mốc cuộn/trang đã đánh dấu
+  // đang hiện trên spread — không còn hiện khắp chương.
+  const bookmarkedHere = visibleBookmark() !== undefined;
 
   // Thanh trượt dưới (v0.3.4): kéo chỉ đổi vị trí hiển thị, thả ra mới
   // nhảy trang. Trước đây mỗi tick kéo đều nạp trang + ghi lịch sử SQLite
@@ -2947,7 +3208,7 @@ export default function Reader({
                 <>
                   <div
                     key={`paged-left-${cur}`}
-                    className={`page-slot ${twoPage ? "left" : "single"}${bookmarks.some((b) => b.page === cur) ? " bookmarked" : ""}`}
+                    className={`page-slot ${twoPage ? "left" : "single"}${bookmarks.some((b) => bookmarkOnSub(b, cur, subPage)) ? " bookmarked" : ""}`}
                     onPointerDown={(e) => onPointerDown(e, -1, "left")}
                     onPointerMove={onPointerMove}
                     onPointerUp={onPointerUp}
@@ -2960,7 +3221,7 @@ export default function Reader({
                   {twoPage && (
                     <div
                       key={`paged-right-${cur}`}
-                      className="page-slot right"
+                      className={`page-slot right${bookmarks.some((b) => bookmarkOnSub(b, cur, subPage + 1)) ? " bookmarked" : ""}`}
                       onPointerDown={(e) => onPointerDown(e, 1, "right")}
                       onPointerMove={onPointerMove}
                       onPointerUp={onPointerUp}
@@ -2985,7 +3246,7 @@ export default function Reader({
                 ) : (
                   <div
                     key={leftIndex}
-                    className={`page-slot ${twoPage ? "left" : "single"}${extractFullPageImageUrl(left) ? " img" : ""}${bookmarks.some((b) => b.page === leftIndex) ? " bookmarked" : ""}`}
+                    className={`page-slot ${twoPage ? "left" : "single"}${extractFullPageImageUrl(left) ? " img" : ""}${bookmarks.some((b) => (isTextBook && !pagedActive ? bookmarkVisibleScroll(b, leftIndex, scrollFrac) : b.page === leftIndex)) ? " bookmarked" : ""}`}
                     style={useAspectSlots ? { flex: "none", width: leftSlotW } : undefined}
                     onPointerDown={(e) => onPointerDown(e, rtl ? 1 : -1, "left")}
                     onPointerMove={onPointerMove}
@@ -3054,7 +3315,7 @@ export default function Reader({
                             : "#fdfcf8"
                   }
                   dark={isComic || pageTheme === "night"}
-                  strips={pagedActive ? 12 : undefined}
+                  strips={pagedActive ? 6 : undefined}
                   front={
                     leafFacesRef.current?.front ??
                     renderFace(cacheRef.current.get(curl.front), false, curl.front, true)
@@ -3214,9 +3475,17 @@ export default function Reader({
             onOpenSheet={(s) => setSheet(s)}
             bookmarks={bookmarks}
             currentPage={cur}
-            onJump={jumpTo}
+            currentSub={pagedActive ? subPage : null}
+            isTextBook={isTextBook}
+            onJump={(b) => void jumpToBookmark(b)}
             onDelete={(id) => {
               void api.bookmarkDelete(id).then(() => refreshBookmarks());
+            }}
+            onDeleteAll={() => {
+              void api
+                .bookmarksDeleteAll(bookId)
+                .then(() => refreshBookmarks())
+                .then(() => showToast("Đã xóa toàn bộ đánh dấu của cuốn này."));
             }}
           />
         )}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { READER_FONTS } from "../lib/fonts";
+import { bookmarkLabel, bookmarkSub } from "../lib/bookmarks";
 import type {
   Bookmark,
   Chapter,
@@ -618,11 +619,15 @@ export function GridSheet(p: GridProps) {
 export interface BookmarksProps extends CommonProps {
   bookmarks: Bookmark[];
   currentPage: number;
-  onJump: (page: number) => void;
+  currentSub: number | null;
+  isTextBook: boolean;
+  onJump: (b: Bookmark) => void;
   onDelete: (id: number) => void;
+  onDeleteAll: () => void;
 }
 
 export function BookmarksSheet(p: BookmarksProps) {
+  const [confirmClear, setConfirmClear] = useState(false);
   return (
     <SheetShell title="Đánh dấu" onClose={p.onClose} onOpenSheet={p.onOpenSheet}>
       {p.bookmarks.length === 0 ? (
@@ -637,11 +642,14 @@ export function BookmarksSheet(p: BookmarksProps) {
               <button
                 className="mr-main"
                 style={{ background: "none", border: "none", padding: 0, textAlign: "left", cursor: "pointer", flex: 1, minWidth: 0 }}
-                onClick={() => p.onJump(b.page)}
+                onClick={() => p.onJump(b)}
               >
                 <div className="mr-title">
-                  Trang {b.page + 1}
-                  {b.page === p.currentPage ? " · đang đọc" : ""}
+                  {bookmarkLabel(b, p.isTextBook)}
+                  {b.page === p.currentPage &&
+                  (p.currentSub === null || bookmarkSub(b) === p.currentSub)
+                    ? " · đang đọc"
+                    : ""}
                 </div>
                 <div className="mr-sub">
                   {b.chapter ? `${b.chapter} · ` : ""}
@@ -654,6 +662,27 @@ export function BookmarksSheet(p: BookmarksProps) {
               </button>
             </div>
           ))}
+          {confirmClear ? (
+            <div className="mark-row">
+              <span className="mr-sub" style={{ flex: 1 }}>
+                Xóa toàn bộ {p.bookmarks.length} đánh dấu của cuốn này?
+              </span>
+              <button className="mr-del" onClick={() => { setConfirmClear(false); p.onDeleteAll(); }}>
+                Xóa hết
+              </button>
+              <button className="mr-del" onClick={() => setConfirmClear(false)}>
+                Hủy
+              </button>
+            </div>
+          ) : (
+            <button
+              className="mitem"
+              style={{ marginTop: 12 }}
+              onClick={() => setConfirmClear(true)}
+            >
+              <span className="mi-label">Xóa toàn bộ đánh dấu của cuốn này</span>
+            </button>
+          )}
         </div>
       )}
     </SheetShell>
