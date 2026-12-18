@@ -768,16 +768,18 @@ export default function Reader({
     try {
       setBookmarks(await api.bookmarksList(bookId));
     } catch {
-      setBookmarks([]);
+      // v0.3.25: không nuốt lỗi thành danh sách rỗng nữa (lỗi book_id
+      // từng làm đánh dấu "mất" âm thầm) — báo rõ, đọc vẫn tiếp tục.
+      showToast("Không đọc được danh sách đánh dấu.");
     }
-  }, [bookId]);
+  }, [bookId, showToast]);
   const refreshHighlights = useCallback(async () => {
     try {
       setHighlights(await api.highlightsList(bookId));
     } catch {
-      setHighlights([]);
+      showToast("Không đọc được danh sách gạch chân.");
     }
-  }, [bookId]);
+  }, [bookId, showToast]);
   useEffect(() => {
     void refreshBookmarks();
     void refreshHighlights();
@@ -1074,13 +1076,20 @@ export default function Reader({
             pages,
             pages.map((p) => cacheRef.current.get(p)),
           );
+          // v0.3.25: đo sẵn số trang con chương kế/trước lúc rảnh để
+          // lật qua biên chương không phải đo (dựng DOM + layout cả
+          // chương) ngay trong cú lật.
+          if (pagedRef.current && !busyRef.current) {
+            measureChapter(cur + 1);
+            measureChapter(cur - 1);
+          }
         } catch {
           // Bỏ qua.
         }
       })();
     }, 50);
     return () => window.clearTimeout(t);
-  }, [cur, curSides.left, curSides.right, nextSpread, total, twoPage, rtl, ensure, decodeImages]);
+  }, [cur, curSides.left, curSides.right, nextSpread, total, twoPage, rtl, ensure, decodeImages, measureChapter]);
 
   // v0.3.9: chờ 1 promise nhưng tối đa `ms` — quá hạn thì tiếp tục với
   // trang placeholder thay vì treo mãi (vd Rust invoke treo, img.decode
@@ -2576,7 +2585,7 @@ export default function Reader({
     const p = cacheRef.current.get(chapter);
     if (!p) {
       return (
-        <div key={`${chapter}-${sub}`} className="page-face page-loading">
+        <div key={chapter} className="page-face page-loading">
           Đang tải chương…
         </div>
       );
@@ -2585,7 +2594,7 @@ export default function Reader({
       return renderFace(p, false, chapter, forLeaf);
     }
     return (
-      <div key={`${chapter}-${sub}`} className="page-face">
+      <div key={chapter} className="page-face">
         <div
           className={`epub-page paged${forLeaf ? " leaf-copy" : ""}`}
           data-page={forLeaf ? undefined : chapter}
@@ -2937,7 +2946,7 @@ export default function Reader({
               {pagedActive ? (
                 <>
                   <div
-                    key={`paged-left-${cur}-${subPage}`}
+                    key={`paged-left-${cur}`}
                     className={`page-slot ${twoPage ? "left" : "single"}${bookmarks.some((b) => b.page === cur) ? " bookmarked" : ""}`}
                     onPointerDown={(e) => onPointerDown(e, -1, "left")}
                     onPointerMove={onPointerMove}
@@ -2950,7 +2959,7 @@ export default function Reader({
                   </div>
                   {twoPage && (
                     <div
-                      key={`paged-right-${cur}-${subPage}`}
+                      key={`paged-right-${cur}`}
                       className="page-slot right"
                       onPointerDown={(e) => onPointerDown(e, 1, "right")}
                       onPointerMove={onPointerMove}
@@ -3045,6 +3054,7 @@ export default function Reader({
                             : "#fdfcf8"
                   }
                   dark={isComic || pageTheme === "night"}
+                  strips={pagedActive ? 12 : undefined}
                   front={
                     leafFacesRef.current?.front ??
                     renderFace(cacheRef.current.get(curl.front), false, curl.front, true)

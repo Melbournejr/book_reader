@@ -47,6 +47,9 @@ export interface CurlLeafProps {
   frontBg: string;
   backBg: string;
   dark?: boolean;
+  /** Số lát uốn (mặc định 16). Sách chữ lật trang con dùng 12: mỗi lát
+   *  là 1 bản DOM toàn chương, ít lát hơn = lật nhẹ hơn hẳn (v0.3.25). */
+  strips?: number;
 }
 
 /** Số lát tối đa: 1 phẳng trước + 16 uốn + 1 phẳng sau = 18. */
@@ -70,6 +73,7 @@ export const CurlLeaf = memo(
       frontBg,
       backBg,
       dark = false,
+      strips,
     },
     ref,
   ) {
@@ -90,6 +94,7 @@ export const CurlLeaf = memo(
       perspective: PERSPECTIVE_PX,
       stageW: width,
       stageH: height,
+      strips,
     };
 
     if (liveRef.current.grab !== grab) {
@@ -301,7 +306,7 @@ export const CurlLeaf = memo(
             pointerEvents: "none",
           }}
         >
-          {Array.from({ length: CURL_LEAF_MAX_STRIPS }, (_, i) => {
+          {Array.from({ length: (strips ?? CURL_STRIP_COUNT) + 2 }, (_, i) => {
             const strip = geo.strips[i];
             const showBack = strip?.visibleFace === "back";
             const sl = strip?.shadeLight ?? 0;
