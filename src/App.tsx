@@ -30,6 +30,7 @@ import { downscaleDataUrl } from "./lib/thumbs";
 import { resolveInitialRtl } from "./lib/spread";
 import { APP_VERSION } from "./lib/update";
 import { buildProgressEntry, progressMetaOf } from "./lib/progress";
+import { LruCache } from "./lib/lru";
 import {
   findLocalForHistoryEntry,
   historyForLocalBook,
@@ -503,7 +504,7 @@ export default function App() {
         const toc = await api.epubToc(meta.path);
         const total = toc.length;
         if (total === 0) throw new Error("EPUB không có chương nào đọc được.");
-        const chapterCache = new Map<number, ReaderPage>();
+        const chapterCache = new LruCache<number, ReaderPage>(32);
         const load = async (i: number): Promise<ReaderPage> => {
           const hit = chapterCache.get(i);
           if (hit) return hit;
