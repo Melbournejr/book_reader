@@ -117,6 +117,8 @@ pub struct AppState {
     pub mobi_slice_cache: Mutex<MobiSliceCache>,
     /// Giữ mở handle file MOBI gần nhất để tránh `File::open` lặp lại mỗi ảnh.
     pub mobi_file: Mutex<Option<(String, File)>>,
+    /// Giữ mở ZIP của EPUB gần nhất (path, size, mtime, archive) — v0.3.25.
+    pub epub_zip: Mutex<Option<(String, u64, u64, ZipArchive<File>)>>,
 }
 
 /// Chỉ mục CBZ đã sắp xếp tự nhiên: (chỉ số trong ZIP, tên file).
@@ -431,9 +433,46 @@ fn epub_toc(path: String) -> Result<Vec<epub::Chapter>, String> {
     epub::toc(&path)
 }
 
+/// Đọc entry EPUB qua archive giữ mở trong AppState (khóa path+size+mtime,
+/// file đổi thì mở lại). Không có state thì đọc thẳng như cũ.
+fn read_epub_entry(
+    state: Option<&AppState>,
+    path: &str,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let Some(st) = state else {
+        return epub::read_entry(path, name);
+    };
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let size = meta.len();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut guard = st.epub_zip.lock().unwrap();
+    let fresh = matches!(
+        guard.as_ref(),
+        Some((p, s, m, _)) if p == path && *s == size && *m == modified
+    );
+    if !fresh {
+        let f = File::open(path).map_err(|e| e.to_string())?;
+        let zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
+        *guard = Some((path.to_string(), size, modified, zip));
+    }
+    let (_, _, _, zip) = guard.as_mut().unwrap();
+    epub::read_entry_from(zip, name)
+}
+
 #[tauri::command]
-fn epub_chapter(path: String, href: String) -> Result<String, String> {
-    epub::chapter_html(&path, &href)
+fn epub_chapter(
+    state: State<AppState>,
+    path: String,
+    href: String,
+) -> Result<String, String> {
+    let bytes = read_epub_entry(Some(&state), &path, &href)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // ---------- history (SQLite, xem history.rs) ----------
@@ -837,7 +876,7 @@ fn page_response(uri: &http::Uri, state: Option<&AppState>) -> http::Response<Ve
         }
         "epub" => {
             let entry_href = percent_decode(&tail);
-            let Ok(buf) = epub::read_entry(&file_path, &entry_href) else {
+            let Ok(buf) = read_epub_entry(state, &file_path, &entry_href) else {
                 return err(http::StatusCode::NOT_FOUND, "epub asset not found");
             };
             let m = sniff_image_mime(&buf, &entry_href);
@@ -883,6 +922,7 @@ fn main() {
                 cbz_cache: Mutex::new(HashMap::new()),
                 mobi_slice_cache: Mutex::new(MobiSliceCache::default()),
                 mobi_file: Mutex::new(None),
+                epub_zip: Mutex::new(None),
             });
             Ok(())
         })

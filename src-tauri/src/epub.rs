@@ -52,6 +52,13 @@ fn normalize_zip_path(raw: &str) -> String {
 fn read_zip_entry(path: &str, name: &str) -> Result<Vec<u8>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    read_entry_from(&mut zip, name)
+}
+
+/// Đọc 1 entry từ archive đã mở sẵn (v0.3.25: main.rs giữ mở ZIP của
+/// EPUB đang đọc, khỏi mở file + đọc central directory lại mỗi chương/ảnh
+/// — sách 740 chương càng về cuối càng chậm vì central directory lớn).
+pub fn read_entry_from(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>, String> {
     let norm = normalize_zip_path(name);
     let decoded = normalize_zip_path(&decode_href(name));
     let mut buf = Vec::new();
