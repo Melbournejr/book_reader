@@ -56,6 +56,10 @@ export interface Bookmark {
   chapter?: string | null;
   note?: string | null;
   created_at: number;
+  /** v0.3.26: trang con trong chương (chế độ lật); null = dòng cũ, đầu chương. */
+  sub?: number | null;
+  /** v0.3.26: vị trí cuộn 0..1 trong chương (chế độ cuộn); null = đầu chương. */
+  frac?: number | null;
 }
 
 /** 1 đoạn gạch chân đã lưu (bảng highlights, chỉ EPUB/MOBI). */
