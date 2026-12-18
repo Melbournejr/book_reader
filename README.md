@@ -196,6 +196,23 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.26 — đánh dấu đúng trang con + dựng trang theo đoạn (18/12/2026)
+
+- Đánh dấu lưu đúng trang con (chế độ lật) / mốc cuộn (chế độ cuộn):
+  ruy băng, sao và nút đỏ chỉ hiện ở đúng trang đã đánh dấu, không còn
+  hiện khắp chương. Bấm dòng đánh dấu nhảy đúng trang con. Dòng trùng
+  cũ (vd Trang 546 x3) tự gộp còn 1, giữ dòng cũ nhất. Thêm nút
+  "Xóa toàn bộ đánh dấu của cuốn này" (có hỏi xác nhận). Phím tắt
+  (B/G/F/T...) không còn ăn khi đang mở bảng/menu.
+- Chương dài dựng theo đoạn (windowed rendering): chương cuối có thể
+  tới 187 trang con, nay mặt trang và lá lật chỉ dựng đoạn ~4 trang
+  con quanh vị trí đọc, đoạn sau đo với spacer giữ nguyên dòng chảy
+  cột. Đo fixture chương mẫu 210 trang con (Chromium headless, không
+  phải file thật): chi phí dựng mỗi cú lật ~1.618ms -> ~12,7ms
+  (cột biên đoạn ~24,9ms), nút DOM 14.638 -> 196.
+- Chưa kiểm chứng trên máy thật: Rust biên dịch qua GitHub Actions,
+  WebView2 và file EPUB thật của người đọc là cửa cuối.
+
 ### v0.3.25 — rà soát toàn app: sửa đánh dấu/gạch chân + tăng tốc lật trang (18/12/2026)
 - Đánh dấu/gạch chân: 4 lệnh đọc danh sách gửi sai tên tham số
   (`book_id` thay vì `bookId` theo chuẩn Tauri v2) nên danh sách luôn
