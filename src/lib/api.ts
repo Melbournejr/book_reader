@@ -40,12 +40,17 @@ export const api = {
     chapter: string | null;
     note: string | null;
     created_at: number;
+    sub: number | null;
+    frac: number | null;
   }) => invoke("history_bookmark", { b }),
   bookmarksList: (bookId: string) =>
     invoke<Bookmark[]>("bookmarks_list", { bookId }),
   /** Số cuốn có ít nhất 1 bookmark (badge "Đã đánh dấu" ở sidebar, v0.3.0). */
   bookmarksBookCount: () => invoke<number>("bookmarks_book_count"),
   bookmarkDelete: (id: number) => invoke("bookmark_delete", { id }),
+  /** v0.3.26: xóa toàn bộ đánh dấu của đúng 1 cuốn (test sạch từ đầu). */
+  bookmarksDeleteAll: (bookId: string) =>
+    invoke("bookmarks_delete_all", { bookId }),
   highlightAdd: (h: {
     book_id: string;
     page: number;
