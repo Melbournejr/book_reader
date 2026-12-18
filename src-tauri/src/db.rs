@@ -103,6 +103,10 @@ pub fn init(path: &Path) -> Result<(), String> {
     // Cột settings (JSON: zoom/fit/crop/2-trang...) thêm sau cho DB đã tạo
     // từ bản trước — ALTER lỗi nếu cột đã có thì bỏ qua, không chặn app.
     let _ = conn.execute("ALTER TABLE history ADD COLUMN settings TEXT", rusqlite::params![]);
+    // v0.3.26: đánh dấu đúng trang con — sub (chế độ lật) / frac (cuộn).
+    // Dòng cũ NULL = đầu chương. ALTER lỗi nếu cột đã có thì bỏ qua.
+    let _ = conn.execute("ALTER TABLE bookmarks ADD COLUMN sub INTEGER", rusqlite::params![]);
+    let _ = conn.execute("ALTER TABLE bookmarks ADD COLUMN frac REAL", rusqlite::params![]);
     migrate_canonical_ids(&conn);
     Ok(())
 }

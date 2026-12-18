@@ -46,6 +46,12 @@ pub struct Bookmark {
     pub chapter: Option<String>,
     pub note: Option<String>,
     pub created_at: i64,
+    /// v0.3.26: trang con trong chương (chế độ lật); None = đầu chương.
+    #[serde(default)]
+    pub sub: Option<i64>,
+    /// v0.3.26: vị trí cuộn 0..1 (chế độ cuộn); None = đầu chương.
+    #[serde(default)]
+    pub frac: Option<f64>,
 }
 
 pub fn list(db_path: &Path) -> Result<Vec<HistoryEntry>, String> {
@@ -119,10 +125,20 @@ pub fn save(db_path: &Path, e: HistorySave) -> Result<(), String> {
 
 pub fn add_bookmark(db_path: &Path, b: Bookmark) -> Result<(), String> {
     let conn = db::open(db_path)?;
+    // v0.3.26: không tạo dòng trùng cùng sách+chương+trang con/mốc cuộn
+    // (hồi danh sách hỏng, bấm test nhiều lần sinh Trang 546 x3).
     conn.execute(
-        "INSERT INTO bookmarks (book_id, page, chapter, note, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![b.book_id, b.page, b.chapter, b.note, b.created_at],
+        "DELETE FROM bookmarks WHERE book_id = ?1 AND page = ?2
+           AND COALESCE(sub, -1) = COALESCE(?3, -1)
+           AND COALESCE(CAST(ROUND(frac * 20) AS INTEGER), -1)
+               = COALESCE(CAST(ROUND(?4 * 20) AS INTEGER), -1)",
+        rusqlite::params![b.book_id, b.page, b.sub, b.frac],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO bookmarks (book_id, page, chapter, note, created_at, sub, frac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![b.book_id, b.page, b.chapter, b.note, b.created_at, b.sub, b.frac],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -137,14 +153,26 @@ pub struct BookmarkOut {
     pub chapter: Option<String>,
     pub note: Option<String>,
     pub created_at: i64,
+    pub sub: Option<i64>,
+    pub frac: Option<f64>,
 }
 
 pub fn list_bookmarks(db_path: &Path, book_id: &str) -> Result<Vec<BookmarkOut>, String> {
     let conn = db::open(db_path)?;
+    // v0.3.26: gộp trùng cũ tự động, giữ dòng cũ nhất, chỉ cuốn này.
+    // Idempotent: chạy lại không đổi gì thêm.
+    let _ = conn.execute(
+        "DELETE FROM bookmarks WHERE book_id = ?1 AND id NOT IN (
+           SELECT MIN(id) FROM bookmarks WHERE book_id = ?1
+           GROUP BY page, COALESCE(sub, -1),
+                    COALESCE(CAST(ROUND(frac * 20) AS INTEGER), -1))",
+        rusqlite::params![book_id],
+    );
     let mut stmt = conn
         .prepare(
-            "SELECT id, book_id, page, chapter, note, created_at
-             FROM bookmarks WHERE book_id = ?1 ORDER BY page ASC, created_at DESC",
+            "SELECT id, book_id, page, chapter, note, created_at, sub, frac
+             FROM bookmarks WHERE book_id = ?1
+             ORDER BY page ASC, COALESCE(sub, 0) ASC, created_at ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -156,10 +184,23 @@ pub fn list_bookmarks(db_path: &Path, book_id: &str) -> Result<Vec<BookmarkOut>,
                 chapter: r.get(3)?,
                 note: r.get(4)?,
                 created_at: r.get(5)?,
+                sub: r.get(6)?,
+                frac: r.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// v0.3.26: xóa toàn bộ đánh dấu của đúng 1 cuốn.
+pub fn delete_all_bookmarks(db_path: &Path, book_id: &str) -> Result<(), String> {
+    let conn = db::open(db_path)?;
+    conn.execute(
+        "DELETE FROM bookmarks WHERE book_id = ?1",
+        rusqlite::params![book_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn delete_bookmark(db_path: &Path, id: i64) -> Result<(), String> {

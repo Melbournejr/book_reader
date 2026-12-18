@@ -508,6 +508,12 @@ fn bookmark_delete(state: State<AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn bookmarks_delete_all(state: State<AppState>, book_id: String) -> Result<(), String> {
+    let p = state.db_path.lock().unwrap().clone();
+    history::delete_all_bookmarks(&p, &book_id)
+}
+
+#[tauri::command]
 fn bookmarks_book_count(state: State<AppState>) -> Result<i64, String> {
     let p = state.db_path.lock().unwrap().clone();
     history::bookmarks_book_count(&p)
@@ -942,6 +948,7 @@ fn main() {
             history_bookmark,
             bookmarks_list,
             bookmark_delete,
+            bookmarks_delete_all,
             bookmarks_book_count,
             highlight_add,
             highlights_list,
