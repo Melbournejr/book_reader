@@ -196,6 +196,23 @@ không có đọc manga phải → trái. Bản này sửa cả 3 + làm lại g
   không, lật còn ngược không (nhất là truyện ảnh CBZ), manga lật đúng
   chiều + đúng trang chưa, menu mở/đóng có mượt không.
 
+### v0.3.25 — rà soát toàn app: sửa đánh dấu/gạch chân + tăng tốc lật trang (18/12/2026)
+- Đánh dấu/gạch chân: 4 lệnh đọc danh sách gửi sai tên tham số
+  (`book_id` thay vì `bookId` theo chuẩn Tauri v2) nên danh sách luôn
+  rỗng, nút không đổi màu, không ruy băng — dữ liệu đã lưu vẫn còn,
+  sửa xong hiện lại. Lỗi đọc danh sách giờ báo rõ thay vì nuốt im lặng.
+- Hiệu năng (Thiện báo load chậm, càng về cuối càng lag): mặt trang
+  sách chữ không còn dựng lại toàn bộ HTML chương mỗi lần lật trang
+  con (chỉ dịch cột); lá lật sách chữ giảm 16→12 lát (mỗi lát là 1
+  bản DOM toàn chương); cache chương EPUB giới hạn LRU 32 (trước đây
+  tìm trong sách nạp cả 740 chương vào RAM); đo sẵn chương kế lúc
+  rảnh; Rust giữ mở ZIP EPUB đang đọc thay vì mở lại mỗi chương/ảnh.
+  Fixture chương dài đo Chromium: dựng DOM/cú lật ~156ms trước,
+  dịch cột ~0ms sau (lá lật vẫn còn chi phí nhân bản, đã giảm).
+- Rà soát còn lại: mọi invoke khớp lệnh Rust, menu/sheet nối handler
+  thật; Telegram/giọng đọc Windows/WebView2 không kiểm được trên VM.
+  Test 36/36 nhóm.
+
 ### v0.3.24 — font chọn thắng font cứng của EPUB (17/12/2026)
 Thiện test v0.3.23: chọn font dấu ✓ nhảy nhưng chữ truyện không đổi —
 EPUB gắn font cứng inline từng đoạn đè font đã chọn. Ép mọi phần tử
