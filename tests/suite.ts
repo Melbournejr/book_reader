@@ -37,6 +37,21 @@ import { filterTocTitles, MenuSheet } from "../src/components/ReaderSheets";
 import { READER_FONTS, resolveFontId } from "../src/lib/fonts";
 import { LruCache } from "../src/lib/lru";
 import {
+  bookmarkLabel,
+  bookmarkOnSub,
+  bookmarkVisiblePaged,
+  bookmarkVisibleScroll,
+  dedupeBookmarks,
+  shortcutBlocked,
+} from "../src/lib/bookmarks";
+import {
+  segmentIndexForTextOffset,
+  splitChapterSegments,
+  topLevelNodes,
+  windowForSub,
+  type SegmentPlan,
+} from "../src/lib/segments";
+import {
   alignSub,
   canPageStep,
   fracOfSub,
@@ -665,7 +680,7 @@ async function runAllTests() {
   );
 
   check("MOBI PalmDOC LZ77, extraFlags trailing bytes, mio-page image routing & error codes", () => {
-    assert.equal(APP_VERSION, "0.3.25");
+    assert.equal(APP_VERSION, "0.3.26");
     // Trailing extra data stripping (bit 0 overlap + bit 1 backward varint)
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0x00]), 1)), [0x41, 0x42]);
     assert.deepEqual(Array.from(trimMobiRecordExtra(new Uint8Array([0x41, 0x42, 0xff, 0x82]), 2)), [0x41, 0x42]);
@@ -1060,14 +1075,14 @@ async function runAllTests() {
     assert.ok(!novelHtml.includes("Phải → Trái · Manga Nhật"));
   });
 
-  check("Strict JSON tauri.conf.json, version sync 0.3.25 & nav-zone hover CSS specificity", () => {
+  check("Strict JSON tauri.conf.json, version sync 0.3.26 & nav-zone hover CSS specificity", () => {
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
     const tauriRaw = fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8");
     const tauriCfg = JSON.parse(tauriRaw) as { version: string; app: { security: { csp: string } } };
-    assert.equal(pkg.version, "0.3.25");
-    assert.equal(tauriCfg.version, "0.3.25");
-    assert.equal(APP_VERSION, "0.3.25");
+    assert.equal(pkg.version, "0.3.26");
+    assert.equal(tauriCfg.version, "0.3.26");
+    assert.equal(APP_VERSION, "0.3.26");
     assert.ok(!/^\s*\/\//m.test(tauriRaw), "tauri.conf.json must be strict JSON without // comments");
     assert.ok(tauriCfg.app.security.csp.includes("http://mio-page.localhost"));
 
@@ -1970,6 +1985,89 @@ async function runAllTests() {
     assert.equal(lru.get(7), undefined);
     assert.equal(lru.get(9), "c9");
   });
+
+  // v0.3.26 — đánh dấu đúng trang con, gộp trùng, khóa phím tắt khi mở sheet.
+  check("v0.3.26 bookmark exact sub-page identity + dedupe + keyboard guard", () => {
+    const bm = (id: number, page: number, sub: number | null, frac: number | null = null, created_at = id) =>
+      ({ id, book_id: "b1", page, sub, frac, created_at, chapter: null, note: null });
+    // Chỉ đúng trang con đã đánh dấu mới hiện, trang con khác cùng chương không.
+    assert.equal(bookmarkOnSub(bm(1, 559, 8), 559, 8), true);
+    assert.equal(bookmarkOnSub(bm(1, 559, 8), 559, 9), false);
+    assert.equal(bookmarkOnSub(bm(1, 559, 8), 737, 8), false);
+    // Spread 2 trang: hiện khi trang con nằm trong spread đang mở.
+    assert.equal(bookmarkVisiblePaged(bm(1, 559, 9), 559, 8, 2), true);
+    assert.equal(bookmarkVisiblePaged(bm(1, 559, 9), 559, 10, 2), false);
+    // Dòng cũ sub null = đầu chương.
+    assert.equal(bookmarkOnSub(bm(2, 545, null), 545, 0), true);
+    assert.equal(bookmarkOnSub(bm(2, 545, null), 545, 3), false);
+    // Cuộn: theo mốc frac.
+    assert.equal(bookmarkVisibleScroll(bm(3, 10, null, 0.5), 10, 0.51), true);
+    assert.equal(bookmarkVisibleScroll(bm(3, 10, null, 0.5), 10, 0.9), false);
+    // Gộp trùng Trang 546 x3 giữ dòng cũ nhất; khác trang con giữ cả.
+    const deduped = dedupeBookmarks([
+      bm(5, 545, null, null, 300), bm(3, 545, null, null, 100),
+      bm(4, 545, null, null, 200), bm(6, 545, 4, null, 400),
+    ]);
+    assert.deepEqual(deduped.map((b) => b.id), [3, 6]);
+    assert.equal(bookmarkLabel(bm(1, 559, 8), true), "Chương 560 · trang con 9");
+    // Phím tắt không ăn khi sheet mở, Escape vẫn qua.
+    assert.equal(shortcutBlocked(true, "b"), true);
+    assert.equal(shortcutBlocked(true, "g"), true);
+    assert.equal(shortcutBlocked(true, "Escape"), false);
+    assert.equal(shortcutBlocked(false, "b"), false);
+    // Schema/API/Rust khóa cùng nhau.
+    const api = fs.readFileSync(path.join(process.cwd(), "src", "lib", "api.ts"), "utf8");
+    assert.ok(api.includes('invoke("bookmarks_delete_all", { bookId })'));
+    const db = fs.readFileSync(path.join(process.cwd(), "src-tauri", "src", "db.rs"), "utf8");
+    assert.ok(db.includes("ALTER TABLE bookmarks ADD COLUMN sub INTEGER"));
+    assert.ok(db.includes("ALTER TABLE bookmarks ADD COLUMN frac REAL"));
+    const hist = fs.readFileSync(path.join(process.cwd(), "src-tauri", "src", "history.rs"), "utf8");
+    assert.ok(hist.includes("GROUP BY page, COALESCE(sub, -1)"), "dedupe in list path");
+    const main = fs.readFileSync(path.join(process.cwd(), "src-tauri", "src", "main.rs"), "utf8");
+    assert.ok(main.includes("bookmarks_delete_all,"));
+  });
+
+  // v0.3.26 — chia đoạn chương + cửa sổ dựng trang.
+  check("v0.3.26 chapter segment split + window math", () => {
+    const para = (t: string) => `<p>${t.repeat(50)}</p>`;
+    const html = Array.from({ length: 40 }, (_, i) => para(`Đoạn ${i} chữ Việt. `)).join("");
+    const segs = splitChapterSegments(html, 2000);
+    assert.ok(segs.length > 3, "long chapter splits into segments");
+    // Ghép đoạn lại = nguyên chương, textStart liên tục.
+    assert.equal(segs.map((x) => x.html).join(""), html);
+    let acc = 0;
+    for (const seg of segs) {
+      assert.equal(seg.textStart, acc);
+      acc += seg.textLen;
+    }
+    // HTML lệch thẻ -> 1 đoạn nguyên chương, không vỡ.
+    assert.equal(topLevelNodes("<div><p>thiếu đóng"), null);
+    assert.equal(splitChapterSegments("<div><p>thiếu đóng", 100).length, 1);
+    // Cửa sổ cột biên gồm cả 2 đoạn dùng chung cột.
+    const plan: SegmentPlan = {
+      totalSubs: 20,
+      segments: [
+        { html: "<p>A</p>", textStart: 0, textLen: 1, spacerH: 0, startSub: 0, cols: 8 },
+        { html: "<p>B</p>", textStart: 1, textLen: 1, spacerH: 300, startSub: 7, cols: 8 },
+        { html: "<p>C</p>", textStart: 2, textLen: 1, spacerH: 0, startSub: 15, cols: 5 },
+      ],
+    };
+    assert.equal(windowForSub(plan, 3).html, "<p>A</p>");
+    assert.equal(windowForSub(plan, 7).html, "<p>A</p><p>B</p>");
+    assert.equal(windowForSub(plan, 7).startSub, 0);
+    assert.equal(windowForSub(plan, 10).html, "<p>B</p>");
+    assert.equal(windowForSub(plan, 10).spacerH, 300);
+    assert.equal(windowForSub(plan, 19).html, "<p>C</p>");
+    assert.equal(segmentIndexForTextOffset(plan, 1), 1);
+    // Reader dựng mặt trang từ cửa sổ đoạn, không dựng cả chương.
+    const reader = fs.readFileSync(
+      path.join(process.cwd(), "src", "components", "Reader.tsx"), "utf8");
+    assert.ok(reader.includes("windowForSub(plan, sub)"));
+    const pagedFace = reader.slice(reader.indexOf("const renderPagedFace"));
+    assert.ok(!pagedFace.slice(0, 2000).includes("__html: p.content"),
+      "paged face must not mount full chapter");
+  });
+
 
   console.log(`\nALL ${passed} TEST GROUPS PASSED CLEANLY!`);
 }
